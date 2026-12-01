@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pinokio Storage Manager</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-icon">💾</span>
+        <div>
+          <h1>Storage Manager</h1>
+          <p class="subtitle">Discover drives and move apps with automatic junctions</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span id="homePath" class="home-path"></span>
+        <button id="refreshBtn" class="btn btn-ghost" title="Refresh">↻ Refresh</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Detected storage devices</h2>
+        <span id="driveCount" class="muted"></span>
+      </div>
+      <div id="drives" class="list"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Installed applications</h2>
+        <span id="appCount" class="muted"></span>
+      </div>
+      <div id="apps" class="list"></div>
+    </section>
+
+    <section class="panel panel-wide">
+      <div class="panel-head">
+        <h2>Move application</h2>
+      </div>
+      <div id="migrate" class="migrate">
+        <div class="migrate-block">
+          <label class="block-label">Target drive</label>
+          <div id="targetDrives" class="radio-col"></div>
+        </div>
+        <div class="migrate-block">
+          <label class="block-label">Migration</label>
+          <div class="hint">
+            The entire app folder is copied to the selected drive, the original is
+            renamed to <code>.pinokio-backup</code>, and a directory junction is left in its place.
+            The app keeps working through the same Pinokio path.
+          </div>
+          <button id="moveBtn" class="btn btn-primary" disabled>Move selected app</button>
+        </div>
+      </div>
+      <div id="jobs" class="jobs"></div>
+    </section>
+
+    <section class="panel panel-wide">
+      <div class="panel-head">
+        <h2>Link a manually moved app</h2>
+      </div>
+      <div class="link-form">
+        <div class="hint">
+          Already moved an app folder to another drive yourself? Enter its full path below. A directory
+          junction named after the app is created in <code>PINOKIO_HOME/api</code>, pointing at the moved folder.
+          Nothing is copied or moved.
+        </div>
+        <div class="link-fields">
+          <label class="field">
+            <span class="block-label">Moved folder path</span>
+            <input id="linkTarget" class="text-input" type="text" placeholder="E:\PinokioApps\ComfyUI" spellcheck="false">
+          </label>
+          <label class="field">
+            <span class="block-label">Name in Pinokio api folder</span>
+            <input id="linkName" class="text-input" type="text" placeholder="ComfyUI" spellcheck="false">
+          </label>
+          <button id="linkBtn" class="btn btn-primary" disabled>Create link</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast"></div>
+  <script src="app.js"></script>
+</body>
+</html>
