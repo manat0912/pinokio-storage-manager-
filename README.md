@@ -1,35 +1,35 @@
 # Storage Manager
 
-A Pinokio app that discovers your storage drives, scans the real on-disk size of every installed app, and migrates apps to another drive using an automatic NTFS directory junction.
+A Pinokio app for freeing space on your main drive. It moves installed apps to another local volume and leaves a link at the original location in `PINOKIO_HOME/api` so you can keep launching them from Pinokio.
 
-## What it does
+## Platform support
 
-- **Drive discovery** — lists every fixed/removable drive, its filesystem, total space and free space (Windows `Get-CimInstance Win32_LogicalDisk`).
-- **Drive speed checks** — **Scan speeds** measures sequential read and write speeds on detected drives, one at a time. Each check writes and reads a temporary sample of up to 32 MiB.
-- **App size scan** — recursively measures the physical size of each folder under `PINOKIO_HOME/api`, skipping junctions/symlinks so shared virtual-drive data is not double-counted.
-- **Full app migration** — copies an app folder to `<drive>:\PinokioApps\<app>`, renames the original to `<app>.pinokio-backup`, and leaves a directory junction at the original path so the app keeps launching through the same Pinokio path.
-- **Relocation awareness** — apps that are already junctions are shown as "relocated" and are excluded from migration. If the target drive is disconnected, the app is marked accordingly.
-- **Link a manually moved app** — if you already moved an app folder to another drive yourself, enter its path and a name. A directory junction `PINOKIO_HOME/api/<name>` is created pointing at that folder. Nothing is copied or moved.
+| Platform | Example destination | Link at the original app path |
+| --- | --- | --- |
+| Windows | `E:\PinokioApps\ComfyUI` | Directory junction |
+| macOS | `/Volumes/Apps/PinokioApps/ComfyUI` | Symbolic link |
+| Linux | `/mnt/apps/PinokioApps/ComfyUI` | Symbolic link |
+
+Windows uses PowerShell and Robocopy. macOS uses Python 3 and the system BSD tar. Linux uses Python 3 and GNU tar. Pinokio supplies Node.js and Python. For a standalone run, use Node.js 20 or later and run `node app/server.js --port 42091` from the Storage Manager checkout inside `PINOKIO_HOME/api`.
+
+On macOS and Linux the destination must be mounted and writable by the account running Pinokio. That account needs write access to the mount root or its existing `PinokioApps` directory. Use a filesystem that supports the app's links and permissions, such as APFS on macOS or ext4 on Linux.
 
 ## How to use
 
 1. Launch **Storage Manager** from the Pinokio home screen.
-2. Select an installed app on the right. You can start a move while sizes are still loading, or click **Scan speeds** to measure all detected drives first.
-3. Pick a target drive.
-4. Click **Move selected app**.
-5. Follow the progress bar in the **Move application** panel. It estimates progress from bytes written and reaches 100% after the Pinokio junction is created.
+2. Stop the installed app you want to move, then select it in **Installed applications**.
+3. Select a different drive or mounted volume and click **Move selected app**.
+4. Follow the **Move application** progress bar. The app stays accessible from its original Pinokio entry after the move. Keep the destination connected when using the moved app.
 
-When the migration finishes, verify the app still launches. The original copy is kept at
-`C:\pinokio\api\<app>.pinokio-backup` — delete it to reclaim space once you are satisfied.
+## Transfer and recovery features
 
-## Important notes
-
-- **Windows only.** Transfers use multithreaded Robocopy. Size scans pause during a move so they do not compete for disk I/O.
-- Storage Manager checks the source and destination before moving, reusing successful measurements for 30 minutes. Fast NVMe-to-NVMe moves keep the 16-worker path. Other moves use fewer workers and request a rate below the slower measured read or write speed. USB drives have lower ceilings. Short speed checks estimate throughput, while the requested rate leaves headroom for the sustained transfer.
-- Drives that cannot be measured use a conservative default. If a test times out or reports a drive I/O error, the move stops before copying the app.
-- **Stop the app first.** Migration is not blocked while the app is running; copy a stopped app to avoid locked-file errors.
-- Keep the target drive connected before launching the app. Apps whose junction target is missing are shown as "drive disconnected".
-- The copy preserves internal junctions and symbolic links. Shared files referenced by those links stay in place. The destination filesystem must support any links in the app.
+- **Drive and app scans.** The drive list shows capacity, free space, and filesystem. App sizes are calculated without following links, so shared models outside the app are excluded from its total. Background size scans pause during a move.
+- **Scan speeds.** Run short sequential read and write tests on available volumes, one at a time. Each uses a temporary sample of up to 32 MiB. If you skip the scan, Storage Manager measures the source and destination when you move an app. Successful measurements are reused for 30 minutes.
+- **Automatic speed tuning.** Fast NVMe transfers use the full-speed path, with 16 Robocopy workers on Windows. Other transfers aim below the slower of the source read and destination write measurements, with lower ceilings for USB. A conservative default applies when the speed is unavailable. A probe timeout or drive I/O error stops the move before copying.
+- **Progress and verification.** Windows estimates copy progress from bytes written. macOS and Linux estimate it from archive bytes streamed. Storage Manager compares directory entries, file sizes, modification times, and link targets. It also checks file and directory permissions on macOS and Linux. The progress bar reaches 100% after the link is verified and the temporary backup is removed.
+- **Automatic backup cleanup.** The original is temporarily renamed inside `PINOKIO_HOME/api`. Once the link resolves to the verified copy, Storage Manager removes the backup created by that move and frees the space.
+- **Retry transfer and Retry cleanup.** A failed copy or verification leaves the original available. After fixing the reported issue, use **Retry transfer** to start the move again. If the app moved and backup removal failed, **Retry cleanup** checks the remaining backup against the destination and continues cleanup. Retry buttons are available for jobs in the current Storage Manager session.
+- **Link a manually moved app.** Enter the absolute path of an existing app folder and its Pinokio app name. Storage Manager creates a launch link without moving files. Relocated apps are marked as linked, and a missing target is shown as disconnected.
 
 ## API
 
@@ -54,14 +54,27 @@ curl http://127.0.0.1:<port>/api/jobs
 ```
 
 ### Start a migration
+
+Use a connected drive letter on Windows, or use a mount path from `/api/state` on macOS and Linux.
+
 ```bash
 curl -X POST http://127.0.0.1:<port>/api/migrate \
   -H "Content-Type: application/json" \
   -d '{"app":"ComfyUI","drive":"E:"}'
+
+curl -X POST http://127.0.0.1:<port>/api/migrate \
+  -H "Content-Type: application/json" \
+  -d '{"app":"ComfyUI","drive":"/Volumes/Apps"}'
+```
+
+### Retry a failed migration
+```bash
+curl -X POST -H 'Content-Type: application/json' \
+  http://127.0.0.1:<port>/api/jobs/job-1/retry
 ```
 
 ### Link a manually moved app
-Creates `PINOKIO_HOME/api/<name>` as a junction to an existing folder (the target must be an absolute path).
+Creates `PINOKIO_HOME/api/<name>` as a link to an existing folder. Use an absolute path.
 ```bash
 curl -X POST http://127.0.0.1:<port>/api/link \
   -H "Content-Type: application/json" \

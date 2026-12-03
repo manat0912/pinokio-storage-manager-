@@ -4,9 +4,13 @@ const fsp = require("fs").promises
 const path = require("path")
 const child_process = require("child_process")
 const { createInterface } = require("readline")
+const { setTimeout: delay } = require("timers/promises")
 const { promisify } = require("util")
 const { probeDrive, transferProfile, watchCopy } = require("./drive-speeds")
+const { verifyCopy } = require("./verify-copy")
+const { posixStorage, checkForMounts, copyWithTar } = require("./posix-storage")
 
+const WINDOWS = process.platform === "win32"
 const APP_DIR = path.resolve(__dirname, "..")
 const HOME = path.resolve(APP_DIR, "..", "..")
 const API_DIR = path.join(HOME, "api")
@@ -35,6 +39,7 @@ const state = {
 }
 
 const jobs = new Map()
+const pendingBackupCleanup = new WeakMap()
 let jobCounter = 0
 let scanProcess = null
 let drivesCache = { data: [], at: 0 }
@@ -95,6 +100,7 @@ const DISCOVER_PS = [
 
 async function discoverDrives() {
   try {
+    if (!WINDOWS) return await posixStorage("discover")
     const { stdout } = await execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", DISCOVER_PS],
       { windowsHide: true, timeout: 12000 })
     const volumes = JSON.parse(stdout.trim() || "[]")
@@ -121,7 +127,20 @@ async function getDrives() {
 }
 
 function driveKey(drive) {
-  return [drive.device, drive.serial, drive.fs, drive.size, drive.bus].join("|")
+  return [drive.device, drive.serial, drive.volumeId, drive.fs, drive.size, drive.bus].join("|")
+}
+
+function windowsDrive(directory) {
+  return path.parse(directory).root.slice(0, 2).toUpperCase()
+}
+
+function driveForLocation(drives, directory, volumeId) {
+  if (WINDOWS) return drives.find(drive => drive.device === windowsDrive(directory))
+  const matches = drives.filter(drive => drive.volumeId === String(volumeId))
+  return matches.find(drive => {
+    const relative = path.relative(drive.device, directory)
+    return !path.isAbsolute(relative) && relative.split(path.sep)[0] !== ".."
+  }) || matches[0]
 }
 
 function currentSpeed(drive) {
@@ -146,11 +165,29 @@ async function scanDriveSpeeds() {
   pauseAppScan()
   try {
     const drives = await getDrives()
-    if (!drives.length) throw new Error("Windows did not report any fixed or removable drives.")
+    if (!drives.length) throw new Error("No local storage volumes were detected.")
+    const appRoot = await fsp.realpath(APP_DIR)
+    const appDrive = driveForLocation(drives, appRoot, (await fsp.stat(appRoot, { bigint: true })).dev)
     for (const drive of drives) {
-      const directory = drive.device === path.parse(APP_DIR).root.slice(0, 2).toUpperCase()
-        ? APP_DIR : drive.device + path.sep
-      await measureSpeed(drive, directory, true)
+      if (drive.device === appDrive?.device) {
+        await measureSpeed(drive, APP_DIR, true)
+      } else if (WINDOWS) {
+        await measureSpeed(drive, drive.device + path.sep, true)
+      } else if (drive.writable) {
+        try {
+          await checkVolume(drive)
+          const existing = path.join(drive.device, "PinokioApps")
+          const writableRoot = await fsp.access(drive.device, fs.constants.W_OK | fs.constants.X_OK)
+            .then(() => true, () => false)
+          const directory = writableRoot ? drive.device : existing
+          if (String((await fsp.stat(directory, { bigint: true })).dev) !== drive.volumeId) {
+            throw new Error("The speed test folder is on a different volume.")
+          }
+          await measureSpeed(drive, directory, true)
+        } catch (error) {
+          driveSpeeds.set(driveKey(drive), { status: "failed", error: error.message, at: Date.now() })
+        }
+      }
     }
   } catch (error) {
     driveScanError = error.message
@@ -167,6 +204,11 @@ function isLink(p) {
   try { return fs.lstatSync(p).isSymbolicLink() } catch (e) { return false }
 }
 
+function validAppName(name) {
+  return typeof name === "string" && name.length > 0 && !name.startsWith(".") &&
+    !/[\/\x00]/.test(name) && (!WINDOWS || (!/[\\:*?"<>|\x01-\x1f]/.test(name) && !/[. ]$/.test(name)))
+}
+
 function listApps() {
   let names = []
   try {
@@ -177,7 +219,6 @@ function listApps() {
     if (name === SELF_NAME) continue
     if (name.startsWith(".")) continue
     const full = path.join(API_DIR, name)
-    if (!fs.existsSync(full)) continue
     let st
     try { st = fs.lstatSync(full) } catch (e) { continue }
     if (!st.isDirectory() && !st.isSymbolicLink()) continue
@@ -187,7 +228,7 @@ function listApps() {
     if (relocated) {
       try {
         target = fs.readlinkSync(full)
-        targetExists = fs.existsSync(target)
+        targetExists = fs.existsSync(path.resolve(path.dirname(full), target))
       } catch (e) { targetExists = false }
     }
     apps.push({
@@ -200,6 +241,7 @@ function listApps() {
       sizeText: "",
       fileCount: null,
       largestFile: null,
+      archiveBytes: null,
       scanning: !relocated,
     })
   }
@@ -219,6 +261,7 @@ function refreshApps() {
       a.sizeText = p.sizeText
       a.fileCount = p.fileCount
       a.largestFile = p.largestFile
+      a.archiveBytes = p.archiveBytes
       a.scanning = false
     }
   }
@@ -251,6 +294,7 @@ function refreshApps() {
       app.sizeText = fmtBytes(row.size)
       app.fileCount = row.fileCount
       app.largestFile = row.largestFile
+      app.archiveBytes = row.archiveBytes
     }
   })
   child.on("close", () => { scanProcess = null; state.scanning = state.apps.some((a) => a.scanning) })
@@ -260,7 +304,7 @@ function refreshApps() {
 // ---------------------------------------------------------------------------
 // Migration engine
 // ---------------------------------------------------------------------------
-function copyApp(source, destination, profile, job) {
+function copyWithRobocopy(source, destination, profile, onBytes) {
   const robocopy = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "robocopy.exe")
   // Keep Robocopy's output small and sample bytes written separately.
   const args = [source, destination, "/E", "/COPY:DAT", "/DCOPY:DAT", "/SL", "/SJ",
@@ -268,14 +312,7 @@ function copyApp(source, destination, profile, job) {
   if (profile.rateMiB != null) args.push("/IORATE:" + profile.rateMiB + "M", "/IOMAXSIZE:1M")
   return new Promise((resolve, reject) => {
     const child = child_process.spawn(robocopy, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] })
-    watchCopy(child, bytes => {
-      if (job.phase !== "copying" || job.status !== "running") return
-      job.bytesCopied = job.totalBytes == null ? bytes : Math.min(bytes, job.totalBytes)
-      if (job.totalBytes > 0) {
-        job.progress = Math.min(99, Math.floor(100 * job.bytesCopied / job.totalBytes))
-      }
-      job.updatedAt = Date.now()
-    })
+    watchCopy(child, onBytes)
     let output = ""
     const collectOutput = (chunk) => { output = (output + chunk).slice(-8192) }
     child.stdout.setEncoding("utf8").on("data", collectOutput)
@@ -289,6 +326,17 @@ function copyApp(source, destination, profile, job) {
   })
 }
 
+async function checkVolume(drive) {
+  const stats = await fsp.stat(drive.device, { bigint: true })
+  if (!stats.isDirectory() || String(stats.dev) !== drive.volumeId) {
+    throw new Error("The target volume is no longer mounted at " + drive.device)
+  }
+}
+
+function createAppLink(target, source) {
+  return fsp.symlink(target, source, WINDOWS ? "junction" : "dir")
+}
+
 async function entryExists(file) {
   try {
     await fsp.lstat(file)
@@ -297,6 +345,90 @@ async function entryExists(file) {
     if (error.code === "ENOENT") return false
     throw error
   }
+}
+
+async function checkDirectory(directory, expected) {
+  const stats = await fsp.lstat(directory, { bigint: true })
+  if (!stats.isDirectory() || stats.isSymbolicLink() ||
+      (expected && (expected.dev !== stats.dev || expected.ino !== stats.ino))) {
+    throw new Error("Folder changed at " + directory)
+  }
+  return stats
+}
+
+async function renameFolder(from, to) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await fsp.rename(from, to)
+      return
+    } catch (error) {
+      if (attempt === 3 || !["EBUSY", "EPERM", "EACCES"].includes(error.code)) throw error
+      await delay(150 * (attempt + 1))
+    }
+  }
+}
+
+async function checkAppLink(src, dest, copied) {
+  await checkDirectory(dest, copied)
+  if (!(await fsp.lstat(src)).isSymbolicLink() ||
+      path.relative(await fsp.realpath(dest), await fsp.realpath(src)) !== "") {
+    throw new Error("Pinokio link does not resolve to " + dest)
+  }
+}
+
+async function finishMigration(job, transfer, retry = false) {
+  const { src, dest, copied, original, timeTolerance } = transfer
+  const backupPath = job.backupPath
+  job.phase = "cleanup"
+  job.updatedAt = Date.now()
+  try {
+    await checkAppLink(src, dest, copied)
+    if (await entryExists(backupPath)) {
+      await checkDirectory(backupPath, original)
+      const backupParent = path.dirname(await fsp.realpath(backupPath))
+      if (path.relative(await fsp.realpath(API_DIR), backupParent) !== "") {
+        throw new Error("Temporary backup is outside the Pinokio API folder")
+      }
+      if (retry) {
+        // A failed cleanup may have deleted part of the backup already.
+        await verifyCopy(backupPath, dest, timeTolerance, true)
+        await checkDirectory(backupPath, original)
+        await checkAppLink(src, dest, copied)
+      }
+      if (!WINDOWS) await checkForMounts(backupPath)
+      await fsp.rm(backupPath, { recursive: true, maxRetries: 2 })
+    }
+  } catch (error) {
+    throw new Error("Move is awaiting backup cleanup at " + backupPath + ". " + error.message)
+  }
+  pendingBackupCleanup.delete(job)
+  job.backupPath = ""
+  job.phase = "done"
+  job.progress = 100
+  job.status = "success"
+  job.updatedAt = Date.now()
+  job.log.push("Verified migration and removed the temporary backup.")
+}
+
+function runJob(job) {
+  const cleanup = pendingBackupCleanup.get(job)
+  job.status = "running"
+  job.updatedAt = Date.now()
+  job.error = null
+  job.retryable = true
+  pauseAppScan()
+  if (!cleanup) {
+    Object.assign(job, {
+      phase: "preparing", progress: 0, copiedFiles: null, totalFiles: null,
+      bytesCopied: null, totalBytes: null, transferLimit: null,
+    })
+  }
+  const task = cleanup ? finishMigration(job, cleanup, true) : runMigration(job)
+  task.catch(error => {
+    job.status = "error"
+    job.error = error.message || String(error)
+    job.updatedAt = Date.now()
+  }).finally(refreshApps)
 }
 
 function startMigration(appName, drive) {
@@ -319,11 +451,7 @@ function startMigration(appName, drive) {
     updatedAt: Date.now(),
   }
   jobs.set(id, job)
-  runMigration(job).catch((e) => {
-    job.status = "error"
-    job.error = String(e && e.message ? e.message : e)
-    job.updatedAt = Date.now()
-  }).finally(refreshApps)
+  runJob(job)
   return job
 }
 
@@ -331,42 +459,51 @@ async function runMigration(job) {
   const appName = job.app
   const drive = job.drive
   const log = job.log
-  job.status = "running"
-
   const src = path.join(API_DIR, appName)
-  const app = state.apps.find((a) => a.name.toLowerCase() === appName.toLowerCase())
-  const srcRoot = path.parse(src).root
-  const destRoot = path.join(drive + path.sep, "PinokioApps")
+  const original = await checkDirectory(src)
+  const app = state.apps.find(a => WINDOWS ? a.name.toLowerCase() === appName.toLowerCase() : a.name === appName)
+  const destRoot = path.join(WINDOWS ? drive + path.sep : drive, "PinokioApps")
   const dest = path.join(destRoot, appName)
 
-  if (drive.toUpperCase() === srcRoot.replace(/[\\/]$/, "").toUpperCase()) {
+  if (WINDOWS && drive === windowsDrive(src)) {
     throw new Error("Target drive is the same as the app's current drive.")
   }
+  let selected
+  if (!WINDOWS) {
+    selected = (await getDrives()).find(volume => volume.device === drive)
+    if (!selected?.writable) throw new Error("Select a mounted, writable local volume.")
+    if (selected.volumeId === String(original.dev)) throw new Error("Select a different volume from the app's current volume.")
+    await checkVolume(selected)
+    await checkForMounts(src)
+  }
   if (await entryExists(dest)) throw new Error("Destination already exists: " + dest)
-  job.totalBytes = app?.sizeBytes ?? null
+  job.totalBytes = (WINDOWS ? app?.sizeBytes : app?.archiveBytes) ?? null
   job.totalFiles = app?.fileCount ?? null
   let largestFile = app?.largestFile ?? 0
-  pauseAppScan()
 
   log.push("Creating " + destRoot)
   await fsp.mkdir(destRoot, { recursive: true })
   const sourcePath = await fsp.realpath(src)
   const destinationPath = await fsp.realpath(destRoot)
+  const targetDisk = (await fsp.stat(destinationPath, { bigint: true })).dev
+  if (selected && (String(targetDisk) !== selected.volumeId ||
+      path.relative(path.join(await fsp.realpath(drive), "PinokioApps"), destinationPath) !== "")) {
+    throw new Error("The target folder must be directly inside the selected volume.")
+  }
   const relative = path.relative(sourcePath, destinationPath)
   if (!relative || (!path.isAbsolute(relative) && relative.split(path.sep)[0] !== "..")) {
     throw new Error("Destination resolves inside the app folder: " + destRoot)
   }
   job.phase = "measuring"
   const volumes = await getDrives()
-  const sourceRoot = path.parse(sourcePath).root
-  const storageRoot = path.parse(await fsp.realpath(APP_DIR)).root
-  const sourceProbeDir = storageRoot.toUpperCase() === sourceRoot.toUpperCase() ? APP_DIR : sourceRoot
+  const sourceProbeDir = (await fsp.stat(APP_DIR, { bigint: true })).dev === original.dev ? APP_DIR : path.dirname(sourcePath)
+  const sourceVolume = driveForLocation(volumes, sourcePath, original.dev)
+  const destinationVolume = selected || driveForLocation(volumes, destinationPath, targetDisk)
   const profiles = []
-  for (const [actualPath, probeDirectory] of [[sourcePath, sourceProbeDir], [destinationPath, destRoot]]) {
-    const device = path.parse(actualPath).root.slice(0, 2).toUpperCase()
-    const volume = volumes.find(item => item.device === device) || { device }
+  for (const [detected, probeDirectory] of [[sourceVolume, sourceProbeDir], [destinationVolume, destRoot]]) {
+    const volume = detected || { device: probeDirectory }
     const speed = await measureSpeed(volume, probeDirectory)
-    if (speed.status === "failed") throw new Error(device + " speed test stopped. " + speed.error)
+    if (speed.status === "failed") throw new Error(volume.device + " speed test stopped. " + speed.error)
     profiles.push({ ...volume, speed })
   }
   if (job.totalBytes == null) {
@@ -375,7 +512,7 @@ async function runMigration(job) {
       const { stdout } = await execFile(process.execPath, [WORKER, API_DIR, JSON.stringify([appName])], { windowsHide: true })
       const size = JSON.parse(stdout)
       if (!size.error) {
-        job.totalBytes = size.size
+        job.totalBytes = WINDOWS ? size.size : size.archiveBytes
         job.totalFiles = size.fileCount
         largestFile = size.largestFile
       }
@@ -387,74 +524,108 @@ async function runMigration(job) {
   job.transferLimit = profile.rateMiB == null ? null : profile.rateMiB * profile.workers * 1024 ** 2
   const stagingRoot = await fsp.mkdtemp(path.join(destRoot, ".pinokio-transfer-"))
   const stagedApp = path.join(stagingRoot, appName)
+  let transfer
 
   try {
     job.phase = "copying"
     job.updatedAt = Date.now()
-    log.push(profile.workers + " copy workers" + (job.transferLimit ? " · " + fmtBytes(job.transferLimit) + "/s requested" : ""))
-    await copyApp(src, stagedApp, profile, job)
-    if (await entryExists(dest)) throw new Error("Destination already exists: " + dest)
-
-    job.phase = "linking"
+    log.push((WINDOWS ? profile.workers + " copy workers" : "Streaming files") +
+      (job.transferLimit ? " · " + fmtBytes(job.transferLimit) + "/s requested" : ""))
+    const reportBytes = bytes => {
+      if (job.phase !== "copying" || job.status !== "running") return
+      job.bytesCopied = job.totalBytes == null ? bytes : Math.min(bytes, job.totalBytes)
+      if (job.totalBytes > 0) job.progress = Math.min(98, Math.floor(100 * job.bytesCopied / job.totalBytes))
+      job.updatedAt = Date.now()
+    }
+    if (WINDOWS) await copyWithRobocopy(src, stagedApp, profile, reportBytes)
+    else await copyWithTar(src, stagedApp, job.transferLimit, reportBytes)
+    job.phase = "verifying"
     job.progress = 99
     job.copiedFiles = job.totalFiles
     job.bytesCopied = job.totalBytes
+    job.updatedAt = Date.now()
+    const fat = /^(?:FAT(?:32)?|exFAT|vfat|msdos)$/i.test(destinationVolume?.fs || "")
+    const timeTolerance = fat ? 2000 : destinationVolume?.fs === "hfs" ? 1000 : WINDOWS ? 0 : 1
+    if (!WINDOWS) await checkForMounts(src)
+    await checkDirectory(stagedApp)
+    await verifyCopy(src, stagedApp, timeTolerance)
+    await checkDirectory(src, original)
+    if (await entryExists(dest)) throw new Error("Destination already exists: " + dest)
+
+    job.phase = "linking"
     job.updatedAt = Date.now()
     let backupPath = src + ".pinokio-backup"
     let i = 1
     while (await entryExists(backupPath)) backupPath = src + ".pinokio-backup-" + (i++)
     log.push("Renaming original to " + path.basename(backupPath))
-    await fsp.rename(src, backupPath)
+    await renameFolder(src, backupPath)
     job.backupPath = backupPath
 
     let published = false
+    let linked = false
+    let copied
     try {
-      await fsp.rename(stagedApp, dest)
+      await renameFolder(stagedApp, dest)
       published = true
-      log.push("Creating directory junction: " + src + " => " + dest)
-      await fsp.symlink(dest, src, "junction")
+      copied = await checkDirectory(dest)
+      log.push("Creating Pinokio link: " + src + " => " + dest)
+      await createAppLink(dest, src)
+      linked = true
+      await checkAppLink(src, dest, copied)
+      transfer = { src, dest, copied, original, timeTolerance }
+      pendingBackupCleanup.set(job, transfer)
     } catch (error) {
-      const copyLocation = published ? " The completed copy is at " + dest + "." : ""
       try {
-        await fsp.rename(backupPath, src)
+        if (linked) {
+          const target = await fsp.readlink(src)
+          if (path.relative(dest, target) !== "") throw new Error("The link at " + src + " changed.")
+          await fsp.unlink(src)
+        }
+        await checkDirectory(backupPath, original)
+        await renameFolder(backupPath, src)
         job.backupPath = ""
       } catch (rollbackError) {
+        job.retryable = false
         throw new Error("Could not restore the original path. The original app is at " + backupPath +
-          ". " + rollbackError.message + copyLocation)
+          ". " + rollbackError.message)
       }
-      throw new Error("Could not finish the move. The original path was restored. " + error.message + copyLocation)
+      if (published) {
+        try {
+          if (!copied) throw new Error("Could not verify the published folder. " + error.message)
+          await checkDirectory(dest, copied)
+          await renameFolder(dest, stagedApp)
+        } catch (rollbackError) {
+          throw new Error("The original path was restored. Could not clear the copy at " + dest + ". " + rollbackError.message)
+        }
+      }
+      throw new Error("Could not finish the move. The original path was restored. " + error.message)
     }
   } finally {
     try {
+      if (!WINDOWS) await checkForMounts(stagingRoot)
       await fsp.rm(stagingRoot, { recursive: true, force: true })
     } catch (error) {
       log.push("Could not remove temporary copy at " + stagingRoot + ": " + error.message)
     }
   }
 
-  job.phase = "done"
-  job.progress = 100
-  job.status = "success"
-  job.updatedAt = Date.now()
-  log.push("Migration complete.")
+  await finishMigration(job, transfer)
 }
 
-// Link an app folder that was already moved by hand: creates
-// PINOKIO_HOME/api/<name> as a directory junction pointing at `target`.
-// The app files stay where they are; nothing is copied.
+// Link an app folder that was already moved by hand.
 async function linkExisting(name, target) {
   const linkPath = path.join(API_DIR, name)
   if (fs.existsSync(linkPath) || isLink(linkPath)) {
     throw new Error("Something already exists at " + linkPath)
   }
-  await fsp.symlink(target, linkPath, "junction")
-  if (!isLink(linkPath)) throw new Error("Junction was not created (verification failed).")
+  await createAppLink(target, linkPath)
+  await checkAppLink(linkPath, target)
   refreshApps()
   return linkPath
 }
 
-function isInsideApiDir(p) {
-  const rel = path.relative(API_DIR, p)
+function isInsideApiDir(p, apiRoot) {
+  const rel = path.relative(apiRoot, p)
   return rel === "" || (!path.isAbsolute(rel) && rel.split(path.sep)[0] !== "..")
 }
 
@@ -493,12 +664,26 @@ async function buildState() {
   refreshApps()
   const drives = await getDrives()
   const apps = state.apps.map((a) => ({ ...a }))
+  let homeDevice = WINDOWS ? windowsDrive(HOME) : null
+  let homeVolumeId
+  if (!WINDOWS) {
+    const root = await fsp.realpath(API_DIR).catch(() => null)
+    const info = root && await fsp.stat(root, { bigint: true }).catch(() => null)
+    if (info) {
+      homeVolumeId = String(info.dev)
+      homeDevice = driveForLocation(drives, root, homeVolumeId)?.device || null
+    }
+  }
   return {
     platform: state.platform,
     home: state.home,
     apiDir: state.apiDir,
+    homeDevice,
     scanning: state.scanning,
-    drives: drives.map(({ serial, ...drive }) => ({ ...drive, speed: currentSpeed({ ...drive, serial }) })),
+    drives: drives.map(drive => {
+      const { serial, volumeId, ...visible } = drive
+      return { ...visible, isHome: WINDOWS ? drive.device === homeDevice : volumeId === homeVolumeId, speed: currentSpeed(drive) }
+    }),
     driveScanActive,
     driveScanError,
     moving: activeMigration(),
@@ -517,6 +702,23 @@ const server = http.createServer(async (req, res) => {
     if (pathname === "/api/jobs") {
       return json(res, 200, [...jobs.values()].map((j) => ({ ...j })))
     }
+    const retry = pathname.match(/^\/api\/jobs\/(job-\d+)\/retry$/)
+    if (retry && req.method === "POST") {
+      if (!/^application\/json(?:;|$)/i.test(req.headers["content-type"] || "")) {
+        return json(res, 415, { error: "Use application/json to retry a transfer." })
+      }
+      const job = jobs.get(retry[1])
+      if (!job) return json(res, 404, { error: "Transfer job not found." })
+      if (job.status !== "error" || !job.retryable) {
+        return json(res, 409, { error: "This transfer cannot be retried." })
+      }
+      if (driveScanActive || activeMigration()) {
+        return json(res, 409, { error: "Wait for the current drive scan or transfer to finish." })
+      }
+      job.log.push("Retrying " + (pendingBackupCleanup.has(job) ? "backup cleanup." : "the transfer."))
+      runJob(job)
+      return json(res, 202, { jobId: job.id, job })
+    }
     if (pathname === "/api/drive-scan" && req.method === "POST") {
       if (!/^application\/json(?:;|$)/i.test(req.headers["content-type"] || "")) {
         return json(res, 415, { error: "Use application/json to start a drive speed scan." })
@@ -534,15 +736,14 @@ const server = http.createServer(async (req, res) => {
         let payload
         try { payload = JSON.parse(body || "{}") } catch (e) { return json(res, 400, { error: "Invalid JSON" }) }
         const appName = payload?.app
-        if (typeof appName !== "string" || !appName || appName.startsWith(".") ||
-            /[\\/:*?"<>|\x00-\x1f]/.test(appName) || /[. ]$/.test(appName) ||
-            appName.toLowerCase() === SELF_NAME.toLowerCase()) {
+        if (!validAppName(appName) || appName.toLowerCase() === SELF_NAME.toLowerCase()) {
           return json(res, 400, { error: "Invalid app name" })
         }
-        if (typeof payload.drive !== "string" || !/^[a-z]:$/i.test(payload.drive)) {
-          return json(res, 400, { error: "Select a destination drive letter" })
+        if (typeof payload.drive !== "string" || !(WINDOWS ? /^[a-z]:$/i.test(payload.drive) :
+            path.isAbsolute(payload.drive) && !payload.drive.includes("\0"))) {
+          return json(res, 400, { error: WINDOWS ? "Select a destination drive letter" : "Select a mounted destination volume" })
         }
-        const drive = payload.drive.toUpperCase()
+        const drive = WINDOWS ? payload.drive.toUpperCase() : payload.drive
         if (driveScanActive || activeMigration()) {
           return json(res, 409, { error: "Wait for the current drive scan or transfer to finish." })
         }
@@ -553,7 +754,7 @@ const server = http.createServer(async (req, res) => {
         } catch (error) {
           return json(res, 500, { error: error.message })
         }
-        if (source?.isSymbolicLink()) return json(res, 400, { error: "App is already relocated via a junction" })
+        if (source?.isSymbolicLink()) return json(res, 400, { error: "App is already relocated via a link" })
         if (!source?.isDirectory()) return json(res, 404, { error: "App folder not found: " + src })
         const job = startMigration(appName, drive)
         return json(res, 200, { jobId: job.id, job })
@@ -566,20 +767,26 @@ const server = http.createServer(async (req, res) => {
       req.on("end", async () => {
         let payload
         try { payload = JSON.parse(body || "{}") } catch (e) { return json(res, 400, { error: "Invalid JSON" }) }
-        const name = String(payload.name || "").trim()
+        const name = String(payload?.name || "").trim()
         // Accept paths pasted with surrounding quotes (Windows "Copy as path")
-        const target = String(payload.target || "").trim().replace(/^["']+|["']+$/g, "").trim()
+        const target = String(payload?.target || "").trim().replace(/^["']+|["']+$/g, "").trim()
         if (!name || !target) return json(res, 400, { error: "name and target are required" })
-        if (/[\\/:*?"<>|]/.test(name) || name === "." || name === ".." || name.startsWith(".")) {
+        if (!validAppName(name)) {
           return json(res, 400, { error: "Invalid name" })
         }
-        if (name === SELF_NAME) return json(res, 400, { error: "That name is reserved for Storage Manager" })
+        if (name.toLowerCase() === SELF_NAME.toLowerCase()) return json(res, 400, { error: "That name is reserved for Storage Manager" })
         if (!path.isAbsolute(target)) return json(res, 400, { error: "Target must be an absolute path" })
-        const resolved = path.resolve(target)
+        let resolved
         let st
-        try { st = fs.statSync(resolved) } catch (e) { return json(res, 404, { error: "Target folder not found: " + resolved }) }
+        try {
+          resolved = await fsp.realpath(target)
+          st = await fsp.stat(resolved)
+        } catch {
+          return json(res, 404, { error: "Target folder not found: " + target })
+        }
         if (!st.isDirectory()) return json(res, 400, { error: "Target is not a folder" })
-        if (isInsideApiDir(resolved)) return json(res, 400, { error: "Target is already inside the Pinokio api folder" })
+        const apiRoot = await fsp.realpath(API_DIR).catch(() => API_DIR)
+        if (isInsideApiDir(resolved, apiRoot)) return json(res, 400, { error: "Target is already inside the Pinokio api folder" })
         try {
           const linkPath = await linkExisting(name, resolved)
           return json(res, 200, { ok: true, path: linkPath, target: resolved })

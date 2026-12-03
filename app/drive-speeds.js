@@ -3,6 +3,7 @@ const path = require("path")
 const { execFile, spawn } = require("child_process")
 const { createInterface } = require("readline")
 const { promisify } = require("util")
+const { posixStorage } = require("./posix-storage")
 
 const MiB = 1024 ** 2
 const execFileAsync = promisify(execFile)
@@ -19,20 +20,24 @@ async function probeDrive(directory) {
       return { status: "unavailable", error: "Too little free space for a speed test." }
     }
     workDir = await fs.mkdtemp(path.join(directory, ".pinokio-speed-"))
-    const { stdout } = await execFileAsync("powershell.exe",
-      [...shellArgs, "-Operation", "Probe", "-ProbeFile", path.join(workDir, "sample.bin")],
-      { ...options, timeout: 12000 })
-    const sample = JSON.parse(stdout)
+    const samplePath = path.join(workDir, "sample.bin")
+    let sample
+    if (process.platform === "win32") {
+      const { stdout } = await execFileAsync("powershell.exe",
+        [...shellArgs, "-Operation", "Probe", "-ProbeFile", samplePath],
+        { ...options, timeout: 12000 })
+      sample = JSON.parse(stdout)
+    } else sample = await posixStorage("probe", samplePath)
     if (sample.read > 0 && sample.write > 0) {
       result = { status: "ready", read: sample.read, write: sample.write }
     } else {
-      const unsupported = [1, 5, 50, 87].includes(sample.code)
+      const unsupported = sample.unavailable || [1, 5, 50, 87].includes(sample.code)
       result = { status: unsupported ? "unavailable" : "failed", error: sample.error || "Incomplete speed test." }
     }
   } catch (error) {
     if (error.killed) result = { status: "failed", error: "The drive did not finish the speed test in time." }
     else if (error.path && !error.syscall?.startsWith("spawn") &&
-        !["EACCES", "EPERM", "ENOTSUP", "ENOSYS", "ENOSPC"].includes(error.code)) {
+        !["EACCES", "EPERM", "ENOTSUP", "ENOSYS", "ENOSPC", "EROFS"].includes(error.code)) {
       result = { status: "failed", error: "The drive could not be accessed during the speed test." }
     } else result = { status: "unavailable", error: "Windows could not run the speed test on this drive." }
   } finally {

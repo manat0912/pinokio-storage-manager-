@@ -185,6 +185,7 @@ body {
 .job-progress span { min-width: 4ch; text-align: right; }
 .job-error { color: var(--danger); font-size: 12px; white-space: pre-wrap; margin-top: 6px; }
 .job-detail { color: var(--muted); font-size: 12px; margin-top: 6px; }
+.job-retry { margin-top: 8px; }
 
 .spinner {
   display: inline-block; width: 14px; height: 14px; border: 2px solid var(--border);

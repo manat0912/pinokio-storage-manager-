@@ -13,7 +13,7 @@
         <span class="brand-icon">💾</span>
         <div>
           <h1>Storage Manager</h1>
-          <p class="subtitle">Discover drives and move apps with automatic junctions</p>
+          <p class="subtitle">Discover drives and move apps with automatic links</p>
         </div>
       </div>
       <div class="topbar-actions">
@@ -56,9 +56,9 @@
         <div class="migrate-block">
           <label class="block-label">Migration</label>
           <div class="hint">
-            The entire app folder is copied to the selected drive, the original is
-            renamed to <code>.pinokio-backup</code>, and a directory junction is left in its place.
-            The app keeps working through the same Pinokio path.
+            Stop the selected app before moving it. Storage Manager copies it to the selected
+            drive, verifies the copy, and creates a link at the original Pinokio path.
+            Once the link is verified, Storage Manager removes the temporary backup.
           </div>
           <button id="moveBtn" class="btn btn-primary" disabled>Move selected app</button>
         </div>
@@ -73,13 +73,13 @@
       <div class="link-form">
         <div class="hint">
           Already moved an app folder to another drive yourself? Enter its full path below. A directory
-          junction named after the app is created in <code>PINOKIO_HOME/api</code>, pointing at the moved folder.
+          link named after the app is created in <code>PINOKIO_HOME/api</code>, pointing at the moved folder.
           Nothing is copied or moved.
         </div>
         <div class="link-fields">
           <label class="field">
             <span class="block-label">Moved folder path</span>
-            <input id="linkTarget" class="text-input" type="text" placeholder="E:\PinokioApps\ComfyUI" spellcheck="false">
+            <input id="linkTarget" class="text-input" type="text" placeholder="Absolute folder path" spellcheck="false">
           </label>
           <label class="field">
             <span class="block-label">Name in Pinokio api folder</span>

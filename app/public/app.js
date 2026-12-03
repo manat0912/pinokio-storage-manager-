@@ -1,6 +1,7 @@
 let state = null
 let selectedApp = null
 let selectedDrive = null
+const retrying = new Set()
 
 const $ = (sel) => document.querySelector(/^[#.]/.test(sel) ? sel : "#" + sel)
 
@@ -15,15 +16,6 @@ function fmtBytes(n) {
 function fmtRate(bytesPerSecond) {
   const rate = bytesPerSecond / (1024 ** 2)
   return rate.toFixed(rate < 10 ? 1 : 0) + " MiB/s"
-}
-
-function driveLetter(root) {
-  const m = String(root || "").match(/^([A-Za-z]:)/)
-  return m ? m[1] : ""
-}
-
-function homeDrive() {
-  return driveLetter(state ? state.home : "")
 }
 
 function toast(msg, kind) {
@@ -42,7 +34,6 @@ async function api(url, opts) {
 }
 
 function renderDrives(drives) {
-  const hd = homeDrive()
   const el = $("drives")
   $("driveCount").textContent = drives.length + " drives"
   if (!drives.length) { el.innerHTML = '<div class="muted">No drives detected.</div>'; return }
@@ -50,7 +41,6 @@ function renderDrives(drives) {
     const used = Math.max(0, (d.size || 0) - (d.free || 0))
     const pct = d.size ? (used / d.size) * 100 : 0
     const cls = pct > 90 ? "danger" : pct > 75 ? "warn" : "ok"
-    const isHome = d.device && d.device.toUpperCase().startsWith(hd.toUpperCase())
     const speed = d.speed
     let speedText = "Speed unmeasured"
     if (speed?.status === "ready") {
@@ -65,7 +55,7 @@ function renderDrives(drives) {
         <div class="drive-row">
           <div class="drive-meta">
             <div class="drive-title">${escapeHtml(d.device || "")} ${escapeHtml(d.volume || "")}</div>
-            <div class="drive-sub">${escapeHtml(d.fs || "")}${isHome ? " · Pinokio home" : ""}</div>
+            <div class="drive-sub">${escapeHtml(d.fs || "")}${d.isHome ? " · Pinokio home" : ""}</div>
           </div>
           <div class="drive-free">${fmtBytes(d.free)} free</div>
         </div>
@@ -80,14 +70,11 @@ function renderDrives(drives) {
 }
 
 function renderTargetDrives(drives) {
-  const hd = homeDrive()
   const el = $("targetDrives")
-  const candidates = drives.filter((d) => {
-    const letter = driveLetter(d.device)
-    return letter && letter.toUpperCase() !== hd.toUpperCase()
-  })
+  const candidates = drives.filter(d => d.device && !d.isHome && d.writable !== false)
+  if (!candidates.some(d => d.device === selectedDrive)) selectedDrive = null
   if (!candidates.length) {
-    el.innerHTML = '<div class="muted">No other drives available as a target.</div>'
+    el.innerHTML = '<div class="muted">No other writable volumes available.</div>'
     return
   }
   el.innerHTML = candidates.map((d) => {
@@ -121,9 +108,9 @@ function renderApps(apps) {
     let loc, badge = ""
     if (a.relocated) {
       loc = a.target ? ("→ " + a.target) : "Relocated"
-      badge = a.targetExists ? '<span class="badge relocated">junction</span>' : '<span class="badge disconnected">drive disconnected</span>'
+      badge = a.targetExists ? '<span class="badge relocated">linked</span>' : '<span class="badge disconnected">drive disconnected</span>'
     } else {
-      loc = "Local · " + driveLetter(a.path) + " drive"
+      loc = state?.homeDevice ? "Local · " + state.homeDevice : "Local"
     }
     const sizeHtml = a.scanning
       ? '<span class="app-size-val"><span class="spinner"></span></span>'
@@ -152,17 +139,19 @@ function renderApps(apps) {
 function renderJobs(jobs) {
   const el = $("jobs")
   if (!jobs.length) { el.innerHTML = ""; return }
+  const busy = state?.driveScanActive || jobs.some(job => job.status === "running")
   el.innerHTML = jobs.map((j) => {
     const done = j.status === "success" || j.status === "error"
     const percent = Math.max(0, Math.min(100, j.progress || 0))
     const phases = {
       preparing: "Preparing destination", measuring: "Checking drive speeds", sizing: "Measuring app size",
-      copying: "Copying files", linking: "Creating Pinokio link",
+      copying: "Copying files", verifying: "Verifying copy", linking: "Creating Pinokio link",
+      cleanup: "Removing original backup",
     }
     const phase = j.status === "success" ? "Complete" : j.status === "error" ? "Failed" : phases[j.phase]
     let detail = ""
     if (j.status === "success") {
-      detail = `Backup left at ${j.backupPath} — delete it after verifying to reclaim space.`
+      detail = "Copy verified and original backup removed."
     } else if (j.status === "error") {
       detail = j.error
     } else if (j.phase === "copying") {
@@ -181,6 +170,9 @@ function renderJobs(jobs) {
           <span>${percent}%</span>
         </div>
         ${detail ? `<div class="${j.status === "error" ? "job-error" : "job-detail"}">${escapeHtml(detail)}</div>` : ""}
+        ${j.status === "error" && j.retryable ? `
+          <button class="btn btn-ghost job-retry" data-retry="${escapeHtml(j.id)}"
+            ${busy || retrying.has(j.id) ? "disabled" : ""}>${j.phase === "cleanup" ? "Retry cleanup" : "Retry transfer"}</button>` : ""}
       </div>`
   }).join("")
 }
@@ -199,6 +191,8 @@ async function loadState() {
     state = await api("/api/state")
     if (!state.home) state.home = state.home || ""
     $("homePath").textContent = state.home || ""
+    $("linkTarget").placeholder = state.platform === "win32"
+      ? "E:\\PinokioApps\\ComfyUI" : state.platform === "darwin" ? "/Volumes/Apps/PinokioApps/ComfyUI" : "/mnt/apps/PinokioApps/ComfyUI"
     renderDrives(state.drives)
     renderApps(state.apps)
     renderTargetDrives(state.drives)
@@ -219,6 +213,24 @@ async function loadJobs() {
     const jobs = await api("/api/jobs")
     renderJobs(jobs)
   } catch (e) {}
+}
+
+async function retryJob(button) {
+  const id = button.dataset.retry
+  if (retrying.has(id)) return
+  retrying.add(id)
+  button.disabled = true
+  try {
+    await api("/api/jobs/" + encodeURIComponent(id) + "/retry", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+    })
+  } catch (error) {
+    toast(error.message, "error")
+  } finally {
+    retrying.delete(id)
+    await loadJobs()
+  }
 }
 
 async function scanSpeeds() {
@@ -301,6 +313,10 @@ $("linkBtn").addEventListener("click", doLink)
 $("refreshBtn").addEventListener("click", loadState)
 $("scanSpeedsBtn").addEventListener("click", scanSpeeds)
 $("moveBtn").addEventListener("click", doMigrate)
+$("jobs").addEventListener("click", event => {
+  const button = event.target.closest("button[data-retry]")
+  if (button) retryJob(button)
+})
 
 loadState()
 setInterval(loadState, 3000)
