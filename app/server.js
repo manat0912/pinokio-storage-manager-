@@ -3,6 +3,9 @@ const fs = require("fs")
 const fsp = require("fs").promises
 const path = require("path")
 const child_process = require("child_process")
+const { createInterface } = require("readline")
+const { promisify } = require("util")
+const { probeDrive, transferProfile, watchCopy } = require("./drive-speeds")
 
 const APP_DIR = path.resolve(__dirname, "..")
 const HOME = path.resolve(APP_DIR, "..", "..")
@@ -10,6 +13,7 @@ const API_DIR = path.join(HOME, "api")
 const PUBLIC_DIR = path.join(__dirname, "public")
 const SELF_NAME = path.basename(APP_DIR)
 const WORKER = path.join(__dirname, "scan-worker.js")
+const execFile = promisify(child_process.execFile)
 
 function parseArgs() {
   const r = {}
@@ -34,6 +38,19 @@ const jobs = new Map()
 let jobCounter = 0
 let scanProcess = null
 let drivesCache = { data: [], at: 0 }
+let driveDiscovery = null
+let driveScanActive = false
+let driveScanError = null
+const driveSpeeds = new Map()
+const speedLifetime = 30 * 60 * 1000
+
+function activeMigration() {
+  return [...jobs.values()].some(job => job.status === "running")
+}
+
+function pauseAppScan() {
+  if (scanProcess && !scanProcess.killed) scanProcess.kill()
+}
 
 function fmtBytes(n) {
   if (n == null || isNaN(n)) return ""
@@ -48,33 +65,99 @@ function fmtBytes(n) {
 // Drive discovery (Windows PowerShell / CIM)
 // ---------------------------------------------------------------------------
 const DISCOVER_PS = [
-  "Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=2 OR DriveType=3' | ForEach-Object {",
+  "$busByDisk = @{}",
+  "Get-Disk -ErrorAction SilentlyContinue | ForEach-Object { $busByDisk[[int]$_.Number] = [string]$_.BusType }",
+  "$busByLetter = @{}",
+  "Get-Partition -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter -match '^[A-Z]$' } | ForEach-Object {",
+  "  $busByLetter[[string]$_.DriveLetter] = $busByDisk[[int]$_.DiskNumber]",
+  "}",
+  "$volumes = Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=2 OR DriveType=3' -ErrorAction SilentlyContinue",
+  "if (!$volumes) {",
+  "  [IO.DriveInfo]::GetDrives() | Where-Object { $_.IsReady -and $_.DriveType -in 'Fixed','Removable' } | ForEach-Object {",
+  "    [pscustomobject]@{ device=$_.Name.Substring(0,2); volume=$_.VolumeLabel; fs=$_.DriveFormat; size=$_.TotalSize;",
+  "      free=$_.AvailableFreeSpace; type=[int]$_.DriveType; bus=$busByLetter[$_.Name.Substring(0,1)] }",
+  "  } | ConvertTo-Json -Compress",
+  "  return",
+  "}",
+  "@($volumes | Where-Object { $_.DeviceID -and $_.FileSystem } | ForEach-Object {",
   "  [pscustomobject]@{",
-  "    device = $_.DeviceID;",
-  "    volume = $_.VolumeName;",
-  "    fs = $_.FileSystem;",
-  "    size = [double]$_.Size;",
-  "    free = [double]$_.FreeSpace;",
+  "    device = $_.DeviceID",
+  "    volume = $_.VolumeName",
+  "    fs = $_.FileSystem",
+  "    size = [double]$_.Size",
+  "    free = [double]$_.FreeSpace",
   "    type = [int]$_.DriveType",
+  "    serial = $_.VolumeSerialNumber",
+  "    bus = $busByLetter[$_.DeviceID.Substring(0,1)]",
   "  }",
-  "} | ConvertTo-Json -Compress"
+  "}) | ConvertTo-Json -Compress"
 ].join("\n")
 
-function discoverDrives() {
-  return new Promise((resolve) => {
-    const child = child_process.spawn("powershell.exe", ["-NoProfile", "-Command", DISCOVER_PS], { windowsHide: true })
-    let out = "", err = ""
-    child.stdout.on("data", (d) => (out += d))
-    child.stderr.on("data", (d) => (err += d))
-    child.on("close", () => {
-      try {
-        let arr = JSON.parse((out || "").trim() || "[]")
-        if (!Array.isArray(arr)) arr = [arr]
-        resolve(arr)
-      } catch (e) { resolve([]) }
+async function discoverDrives() {
+  try {
+    const { stdout } = await execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", DISCOVER_PS],
+      { windowsHide: true, timeout: 12000 })
+    const volumes = JSON.parse(stdout.trim() || "[]")
+    return (Array.isArray(volumes) ? volumes : [volumes])
+  } catch {
+    return []
+  }
+}
+
+async function getDrives() {
+  if (Date.now() - drivesCache.at <= 10000) return drivesCache.data
+  if (!driveDiscovery) {
+    driveDiscovery = discoverDrives().then(data => {
+      const connected = new Set(data.map(driveKey))
+      for (const key of driveSpeeds.keys()) {
+        if (!connected.has(key)) driveSpeeds.delete(key)
+      }
+      drivesCache = { data, at: Date.now() }
+      driveDiscovery = null
+      return data
     })
-    child.on("error", () => resolve([]))
-  })
+  }
+  return driveDiscovery
+}
+
+function driveKey(drive) {
+  return [drive.device, drive.serial, drive.fs, drive.size, drive.bus].join("|")
+}
+
+function currentSpeed(drive) {
+  const entry = driveSpeeds.get(driveKey(drive))
+  if (entry && (entry.status === "scanning" || Date.now() - entry.at < speedLifetime)) return entry
+  return null
+}
+
+async function measureSpeed(drive, directory, force = false) {
+  const cached = currentSpeed(drive)
+  if (!force && cached?.status === "ready") return cached
+  const key = driveKey(drive)
+  driveSpeeds.set(key, { status: "scanning" })
+  const speed = { ...await probeDrive(directory), at: Date.now() }
+  driveSpeeds.set(key, speed)
+  return speed
+}
+
+async function scanDriveSpeeds() {
+  driveScanActive = true
+  driveScanError = null
+  pauseAppScan()
+  try {
+    const drives = await getDrives()
+    if (!drives.length) throw new Error("Windows did not report any fixed or removable drives.")
+    for (const drive of drives) {
+      const directory = drive.device === path.parse(APP_DIR).root.slice(0, 2).toUpperCase()
+        ? APP_DIR : drive.device + path.sep
+      await measureSpeed(drive, directory, true)
+    }
+  } catch (error) {
+    driveScanError = error.message
+  } finally {
+    driveScanActive = false
+    refreshApps()
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -116,6 +199,7 @@ function listApps() {
       sizeBytes: null,
       sizeText: "",
       fileCount: null,
+      largestFile: null,
       scanning: !relocated,
     })
   }
@@ -134,13 +218,14 @@ function refreshApps() {
       a.sizeBytes = p.sizeBytes
       a.sizeText = p.sizeText
       a.fileCount = p.fileCount
+      a.largestFile = p.largestFile
       a.scanning = false
     }
   }
   state.apps = apps
 
   // Size estimates can wait while the drives are busy copying an app.
-  if ([...jobs.values()].some((job) => job.status === "running")) {
+  if (driveScanActive || activeMigration()) {
     for (const app of apps) app.scanning = false
     state.scanning = false
     return
@@ -153,20 +238,19 @@ function refreshApps() {
 
   const child = child_process.spawn(process.execPath, [WORKER, API_DIR, JSON.stringify(toScan)], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] })
   scanProcess = child
-  child.stdout.on("data", (chunk) => {
+  const lines = createInterface({ input: child.stdout })
+  lines.on("line", (line) => {
     if (child.killed) return
-    for (const line of chunk.toString().split("\n")) {
-      if (!line.trim()) continue
-      let row
-      try { row = JSON.parse(line) } catch (e) { continue }
-      const app = state.apps.find((a) => a.name === row.name)
-      if (!app) continue
-      app.scanning = false
-      if (row.error == null) {
-        app.sizeBytes = row.size
-        app.sizeText = fmtBytes(row.size)
-        app.fileCount = row.fileCount
-      }
+    let row
+    try { row = JSON.parse(line) } catch (e) { return }
+    const app = state.apps.find((a) => a.name === row.name)
+    if (!app) return
+    app.scanning = false
+    if (row.error == null) {
+      app.sizeBytes = row.size
+      app.sizeText = fmtBytes(row.size)
+      app.fileCount = row.fileCount
+      app.largestFile = row.largestFile
     }
   })
   child.on("close", () => { scanProcess = null; state.scanning = state.apps.some((a) => a.scanning) })
@@ -176,13 +260,22 @@ function refreshApps() {
 // ---------------------------------------------------------------------------
 // Migration engine
 // ---------------------------------------------------------------------------
-function copyApp(source, destination) {
+function copyApp(source, destination, profile, job) {
   const robocopy = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "robocopy.exe")
-  // Copy links themselves and suppress file listings and per-file progress.
+  // Keep Robocopy's output small and sample bytes written separately.
   const args = [source, destination, "/E", "/COPY:DAT", "/DCOPY:DAT", "/SL", "/SJ",
-    "/MT:16", "/R:1", "/W:1", "/NFL", "/NDL", "/NP", "/NJH"]
+    "/MT:" + profile.workers, "/R:1", "/W:1", "/NFL", "/NDL", "/NP", "/NJH"]
+  if (profile.rateMiB != null) args.push("/IORATE:" + profile.rateMiB + "M", "/IOMAXSIZE:1M")
   return new Promise((resolve, reject) => {
     const child = child_process.spawn(robocopy, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] })
+    watchCopy(child, bytes => {
+      if (job.phase !== "copying" || job.status !== "running") return
+      job.bytesCopied = job.totalBytes == null ? bytes : Math.min(bytes, job.totalBytes)
+      if (job.totalBytes > 0) {
+        job.progress = Math.min(99, Math.floor(100 * job.bytesCopied / job.totalBytes))
+      }
+      job.updatedAt = Date.now()
+    })
     let output = ""
     const collectOutput = (chunk) => { output = (output + chunk).slice(-8192) }
     child.stdout.setEncoding("utf8").on("data", collectOutput)
@@ -214,7 +307,7 @@ function startMigration(appName, drive) {
     drive,
     status: "queued",
     phase: "preparing",
-    progress: null,
+    progress: 0,
     copiedFiles: null,
     totalFiles: null,
     bytesCopied: null,
@@ -241,7 +334,7 @@ async function runMigration(job) {
   job.status = "running"
 
   const src = path.join(API_DIR, appName)
-  const app = state.apps.find((a) => a.name === appName)
+  const app = state.apps.find((a) => a.name.toLowerCase() === appName.toLowerCase())
   const srcRoot = path.parse(src).root
   const destRoot = path.join(drive + path.sep, "PinokioApps")
   const dest = path.join(destRoot, appName)
@@ -252,26 +345,58 @@ async function runMigration(job) {
   if (await entryExists(dest)) throw new Error("Destination already exists: " + dest)
   job.totalBytes = app?.sizeBytes ?? null
   job.totalFiles = app?.fileCount ?? null
-  if (scanProcess && !scanProcess.killed) scanProcess.kill()
+  let largestFile = app?.largestFile ?? 0
+  pauseAppScan()
 
   log.push("Creating " + destRoot)
   await fsp.mkdir(destRoot, { recursive: true })
-  const relative = path.relative(await fsp.realpath(src), await fsp.realpath(destRoot))
+  const sourcePath = await fsp.realpath(src)
+  const destinationPath = await fsp.realpath(destRoot)
+  const relative = path.relative(sourcePath, destinationPath)
   if (!relative || (!path.isAbsolute(relative) && relative.split(path.sep)[0] !== "..")) {
     throw new Error("Destination resolves inside the app folder: " + destRoot)
   }
+  job.phase = "measuring"
+  const volumes = await getDrives()
+  const sourceRoot = path.parse(sourcePath).root
+  const storageRoot = path.parse(await fsp.realpath(APP_DIR)).root
+  const sourceProbeDir = storageRoot.toUpperCase() === sourceRoot.toUpperCase() ? APP_DIR : sourceRoot
+  const profiles = []
+  for (const [actualPath, probeDirectory] of [[sourcePath, sourceProbeDir], [destinationPath, destRoot]]) {
+    const device = path.parse(actualPath).root.slice(0, 2).toUpperCase()
+    const volume = volumes.find(item => item.device === device) || { device }
+    const speed = await measureSpeed(volume, probeDirectory)
+    if (speed.status === "failed") throw new Error(device + " speed test stopped. " + speed.error)
+    profiles.push({ ...volume, speed })
+  }
+  if (job.totalBytes == null) {
+    job.phase = "sizing"
+    try {
+      const { stdout } = await execFile(process.execPath, [WORKER, API_DIR, JSON.stringify([appName])], { windowsHide: true })
+      const size = JSON.parse(stdout)
+      if (!size.error) {
+        job.totalBytes = size.size
+        job.totalFiles = size.fileCount
+        largestFile = size.largestFile
+      }
+    } catch {}
+  }
+
+  const singleLargeFile = largestFile >= 64 * 1024 ** 2 && largestFile >= job.totalBytes / 2
+  const profile = transferProfile(...profiles, singleLargeFile)
+  job.transferLimit = profile.rateMiB == null ? null : profile.rateMiB * profile.workers * 1024 ** 2
   const stagingRoot = await fsp.mkdtemp(path.join(destRoot, ".pinokio-transfer-"))
   const stagedApp = path.join(stagingRoot, appName)
 
   try {
     job.phase = "copying"
     job.updatedAt = Date.now()
-    log.push("Copying files with Robocopy...")
-    await copyApp(src, stagedApp)
+    log.push(profile.workers + " copy workers" + (job.transferLimit ? " · " + fmtBytes(job.transferLimit) + "/s requested" : ""))
+    await copyApp(src, stagedApp, profile, job)
     if (await entryExists(dest)) throw new Error("Destination already exists: " + dest)
 
     job.phase = "linking"
-    job.progress = 100
+    job.progress = 99
     job.copiedFiles = job.totalFiles
     job.bytesCopied = job.totalBytes
     job.updatedAt = Date.now()
@@ -308,6 +433,7 @@ async function runMigration(job) {
   }
 
   job.phase = "done"
+  job.progress = 100
   job.status = "success"
   job.updatedAt = Date.now()
   log.push("Migration complete.")
@@ -365,17 +491,17 @@ function json(res, code, obj) {
 
 async function buildState() {
   refreshApps()
-  if (Date.now() - drivesCache.at > 5000) {
-    drivesCache.data = await discoverDrives()
-    drivesCache.at = Date.now()
-  }
+  const drives = await getDrives()
   const apps = state.apps.map((a) => ({ ...a }))
   return {
     platform: state.platform,
     home: state.home,
     apiDir: state.apiDir,
     scanning: state.scanning,
-    drives: drivesCache.data,
+    drives: drives.map(({ serial, ...drive }) => ({ ...drive, speed: currentSpeed({ ...drive, serial }) })),
+    driveScanActive,
+    driveScanError,
+    moving: activeMigration(),
     apps,
   }
 }
@@ -390,6 +516,16 @@ const server = http.createServer(async (req, res) => {
     }
     if (pathname === "/api/jobs") {
       return json(res, 200, [...jobs.values()].map((j) => ({ ...j })))
+    }
+    if (pathname === "/api/drive-scan" && req.method === "POST") {
+      if (!/^application\/json(?:;|$)/i.test(req.headers["content-type"] || "")) {
+        return json(res, 415, { error: "Use application/json to start a drive speed scan." })
+      }
+      if (driveScanActive || activeMigration()) {
+        return json(res, 409, { error: "Wait for the current drive scan or transfer to finish." })
+      }
+      scanDriveSpeeds()
+      return json(res, 202, { scanning: true })
     }
     if (pathname === "/api/migrate" && req.method === "POST") {
       let body = ""
@@ -407,9 +543,9 @@ const server = http.createServer(async (req, res) => {
           return json(res, 400, { error: "Select a destination drive letter" })
         }
         const drive = payload.drive.toUpperCase()
-        const alreadyMoving = [...jobs.values()].some((job) =>
-          job.status === "running" && job.app.toLowerCase() === appName.toLowerCase())
-        if (alreadyMoving) return json(res, 409, { error: "This app is already being moved" })
+        if (driveScanActive || activeMigration()) {
+          return json(res, 409, { error: "Wait for the current drive scan or transfer to finish." })
+        }
         const src = path.join(API_DIR, appName)
         let source
         try {

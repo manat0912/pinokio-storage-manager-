@@ -77,6 +77,8 @@ body {
 .drive-meta { flex: 1; min-width: 0; }
 .drive-title { font-weight: 600; }
 .drive-sub { color: var(--muted); font-size: 12px; }
+.drive-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: end; }
+.drive-speed { margin-top: 4px; }
 .drive-free { color: var(--accent); font-size: 12px; white-space: nowrap; }
 .bar {
   height: 8px;
@@ -178,6 +180,9 @@ body {
 .job-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
 .job-title { font-weight: 600; }
 .job-phase { color: var(--muted); font-size: 12px; }
+.job-progress { display: flex; align-items: center; gap: 10px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.job-progress progress { flex: 1; min-width: 0; height: 8px; accent-color: var(--accent); }
+.job-progress span { min-width: 4ch; text-align: right; }
 .job-error { color: var(--danger); font-size: 12px; white-space: pre-wrap; margin-top: 6px; }
 .job-detail { color: var(--muted); font-size: 12px; margin-top: 6px; }
 

@@ -5,6 +5,7 @@ A Pinokio app that discovers your storage drives, scans the real on-disk size of
 ## What it does
 
 - **Drive discovery** — lists every fixed/removable drive, its filesystem, total space and free space (Windows `Get-CimInstance Win32_LogicalDisk`).
+- **Drive speed checks** — **Scan speeds** measures sequential read and write speeds on detected drives, one at a time. Each check writes and reads a temporary sample of up to 32 MiB.
 - **App size scan** — recursively measures the physical size of each folder under `PINOKIO_HOME/api`, skipping junctions/symlinks so shared virtual-drive data is not double-counted.
 - **Full app migration** — copies an app folder to `<drive>:\PinokioApps\<app>`, renames the original to `<app>.pinokio-backup`, and leaves a directory junction at the original path so the app keeps launching through the same Pinokio path.
 - **Relocation awareness** — apps that are already junctions are shown as "relocated" and are excluded from migration. If the target drive is disconnected, the app is marked accordingly.
@@ -13,10 +14,10 @@ A Pinokio app that discovers your storage drives, scans the real on-disk size of
 ## How to use
 
 1. Launch **Storage Manager** from the Pinokio home screen.
-2. Select an installed app on the right. You can start a move while sizes are still loading.
+2. Select an installed app on the right. You can start a move while sizes are still loading, or click **Scan speeds** to measure all detected drives first.
 3. Pick a target drive.
 4. Click **Move selected app**.
-5. Follow the transfer status in the **Move application** panel.
+5. Follow the progress bar in the **Move application** panel. It estimates progress from bytes written and reaches 100% after the Pinokio junction is created.
 
 When the migration finishes, verify the app still launches. The original copy is kept at
 `C:\pinokio\api\<app>.pinokio-backup` — delete it to reclaim space once you are satisfied.
@@ -24,6 +25,8 @@ When the migration finishes, verify the app still launches. The original copy is
 ## Important notes
 
 - **Windows only.** Transfers use multithreaded Robocopy. Size scans pause during a move so they do not compete for disk I/O.
+- Storage Manager checks the source and destination before moving, reusing successful measurements for 30 minutes. Fast NVMe-to-NVMe moves keep the 16-worker path. Other moves use fewer workers and request a rate below the slower measured read or write speed. USB drives have lower ceilings. Short speed checks estimate throughput, while the requested rate leaves headroom for the sustained transfer.
+- Drives that cannot be measured use a conservative default. If a test times out or reports a drive I/O error, the move stops before copying the app.
 - **Stop the app first.** Migration is not blocked while the app is running; copy a stopped app to avoid locked-file errors.
 - Keep the target drive connected before launching the app. Apps whose junction target is missing are shown as "drive disconnected".
 - The copy preserves internal junctions and symbolic links. Shared files referenced by those links stay in place. The destination filesystem must support any links in the app.
@@ -37,6 +40,13 @@ The server exposes a JSON API on `http://127.0.0.1:<port>` (the port is chosen a
 curl http://127.0.0.1:<port>/api/state
 ```
 Returns drives and installed apps with sizes.
+
+### Scan drive speeds
+```bash
+curl -X POST -H 'Content-Type: application/json' http://127.0.0.1:<port>/api/drive-scan
+```
+
+Poll `/api/state` for `driveScanActive` and each drive's `speed` result. Rates are in bytes per second.
 
 ### List migration jobs
 ```bash

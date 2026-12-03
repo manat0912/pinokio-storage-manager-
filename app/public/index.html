@@ -27,8 +27,12 @@
     <section class="panel">
       <div class="panel-head">
         <h2>Detected storage devices</h2>
-        <span id="driveCount" class="muted"></span>
+        <div class="drive-actions">
+          <span id="driveCount" class="muted"></span>
+          <button id="scanSpeedsBtn" class="btn btn-ghost" disabled>Scan speeds</button>
+        </div>
       </div>
+      <p id="driveScanError" class="job-error" role="status" hidden></p>
       <div id="drives" class="list"></div>
     </section>
 

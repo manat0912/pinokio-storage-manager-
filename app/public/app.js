@@ -12,6 +12,11 @@ function fmtBytes(n) {
   return (v >= 100 ? v.toFixed(0) : v.toFixed(1)) + " " + units[i]
 }
 
+function fmtRate(bytesPerSecond) {
+  const rate = bytesPerSecond / (1024 ** 2)
+  return rate.toFixed(rate < 10 ? 1 : 0) + " MiB/s"
+}
+
 function driveLetter(root) {
   const m = String(root || "").match(/^([A-Za-z]:)/)
   return m ? m[1] : ""
@@ -39,12 +44,22 @@ async function api(url, opts) {
 function renderDrives(drives) {
   const hd = homeDrive()
   const el = $("drives")
+  $("driveCount").textContent = drives.length + " drives"
   if (!drives.length) { el.innerHTML = '<div class="muted">No drives detected.</div>'; return }
   el.innerHTML = drives.map((d) => {
     const used = Math.max(0, (d.size || 0) - (d.free || 0))
     const pct = d.size ? (used / d.size) * 100 : 0
     const cls = pct > 90 ? "danger" : pct > 75 ? "warn" : "ok"
     const isHome = d.device && d.device.toUpperCase().startsWith(hd.toUpperCase())
+    const speed = d.speed
+    let speedText = "Speed unmeasured"
+    if (speed?.status === "ready") {
+      speedText = `Read ${fmtRate(speed.read)} · Write ${fmtRate(speed.write)}`
+    } else if (speed?.status === "scanning") {
+      speedText = "Measuring read and write speeds…"
+    } else if (speed?.error) {
+      speedText = speed.error
+    }
     return `
       <div class="drive">
         <div class="drive-row">
@@ -59,9 +74,9 @@ function renderDrives(drives) {
           <span>${fmtBytes(used)} used</span>
           <span>${fmtBytes(d.size)} total</span>
         </div>
+        <div class="drive-sub drive-speed">${escapeHtml(speedText)}</div>
       </div>`
   }).join("")
-  $("driveCount").textContent = drives.length + " drives"
 }
 
 function renderTargetDrives(drives) {
@@ -139,21 +154,31 @@ function renderJobs(jobs) {
   if (!jobs.length) { el.innerHTML = ""; return }
   el.innerHTML = jobs.map((j) => {
     const done = j.status === "success" || j.status === "error"
-    const phases = { preparing: "Preparing destination", copying: "Copying files", linking: "Creating Pinokio link" }
+    const percent = Math.max(0, Math.min(100, j.progress || 0))
+    const phases = {
+      preparing: "Preparing destination", measuring: "Checking drive speeds", sizing: "Measuring app size",
+      copying: "Copying files", linking: "Creating Pinokio link",
+    }
     const phase = j.status === "success" ? "Complete" : j.status === "error" ? "Failed" : phases[j.phase]
     let detail = ""
     if (j.status === "success") {
       detail = `Backup left at ${j.backupPath} — delete it after verifying to reclaim space.`
     } else if (j.status === "error") {
       detail = j.error
-    } else if (j.phase === "copying" && j.totalBytes != null) {
-      detail = `About ${fmtBytes(j.totalBytes)} to copy`
+    } else if (j.phase === "copying") {
+      const size = j.totalBytes == null ? "" : `${fmtBytes(j.bytesCopied || 0)} / ${fmtBytes(j.totalBytes)}`
+      const target = j.transferLimit ? `Target ${fmtRate(j.transferLimit)}` : "Full-speed NVMe"
+      detail = [size, target].filter(Boolean).join(" · ")
     }
     return `
       <div class="job">
         <div class="job-head">
           <span class="job-title">${escapeHtml(j.app)} → ${escapeHtml(j.drive)}</span>
           <span class="job-phase">${done ? "" : '<span class="spinner"></span> '}${escapeHtml(phase)}</span>
+        </div>
+        <div class="job-progress">
+          <progress max="100" value="${percent}" aria-label="${escapeHtml(j.app)} transfer progress"></progress>
+          <span>${percent}%</span>
         </div>
         ${detail ? `<div class="${j.status === "error" ? "job-error" : "job-detail"}">${escapeHtml(detail)}</div>` : ""}
       </div>`
@@ -162,7 +187,7 @@ function renderJobs(jobs) {
 
 function updateMoveButton() {
   const btn = $("moveBtn")
-  btn.disabled = !(selectedApp && selectedDrive)
+  btn.disabled = !(selectedApp && selectedDrive) || Boolean(state?.moving || state?.driveScanActive)
 }
 
 function escapeHtml(s) {
@@ -178,6 +203,12 @@ async function loadState() {
     renderApps(state.apps)
     renderTargetDrives(state.drives)
     updateMoveButton()
+    const scanBtn = $("scanSpeedsBtn")
+    scanBtn.disabled = !state.drives.length || state.driveScanActive || state.moving
+    scanBtn.textContent = state.driveScanActive ? "Scanning…" : "Scan speeds"
+    const scanError = $("driveScanError")
+    scanError.textContent = state.driveScanError || ""
+    scanError.hidden = !state.driveScanError
   } catch (e) {
     toast("Failed to load state: " + e.message, "error")
   }
@@ -188,6 +219,16 @@ async function loadJobs() {
     const jobs = await api("/api/jobs")
     renderJobs(jobs)
   } catch (e) {}
+}
+
+async function scanSpeeds() {
+  $("scanSpeedsBtn").disabled = true
+  try {
+    await api("/api/drive-scan", { method: "POST", headers: { "Content-Type": "application/json" } })
+  } catch (error) {
+    toast(error.message, "error")
+  }
+  await loadState()
 }
 
 async function doMigrate() {
@@ -258,8 +299,9 @@ $("linkName").addEventListener("input", () => {
 $("linkBtn").addEventListener("click", doLink)
 
 $("refreshBtn").addEventListener("click", loadState)
+$("scanSpeedsBtn").addEventListener("click", scanSpeeds)
 $("moveBtn").addEventListener("click", doMigrate)
 
 loadState()
 setInterval(loadState, 3000)
-setInterval(loadJobs, 1500)
+setInterval(loadJobs, 1000)
