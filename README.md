@@ -13,21 +13,20 @@ A Pinokio app that discovers your storage drives, scans the real on-disk size of
 ## How to use
 
 1. Launch **Storage Manager** from the Pinokio home screen.
-2. Wait for the app-size scan to finish (sizes fill in progressively).
-3. Select an installed app on the right.
-4. Pick a target drive.
-5. Click **Move selected app**.
-6. Monitor progress in the **Move application** panel.
+2. Select an installed app on the right. You can start a move while sizes are still loading.
+3. Pick a target drive.
+4. Click **Move selected app**.
+5. Follow the transfer status in the **Move application** panel.
 
 When the migration finishes, verify the app still launches. The original copy is kept at
 `C:\pinokio\api\<app>.pinokio-backup` — delete it to reclaim space once you are satisfied.
 
 ## Important notes
 
-- **Windows only.** This launcher uses `robocopy` and `mklink /J`.
+- **Windows only.** Transfers use multithreaded Robocopy. Size scans pause during a move so they do not compete for disk I/O.
 - **Stop the app first.** Migration is not blocked while the app is running; copy a stopped app to avoid locked-file errors.
 - Keep the target drive connected before launching the app. Apps whose junction target is missing are shown as "drive disconnected".
-- Apps that rely on internal junctions (virtual drives / shared models) keep those links pointing at their original locations; only the app's own files are moved.
+- The copy preserves internal junctions and symbolic links. Shared files referenced by those links stay in place. The destination filesystem must support any links in the app.
 
 ## API
 

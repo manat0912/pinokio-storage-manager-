@@ -138,22 +138,24 @@ function renderJobs(jobs) {
   const el = $("jobs")
   if (!jobs.length) { el.innerHTML = ""; return }
   el.innerHTML = jobs.map((j) => {
-    const pct = j.progress || 0
     const done = j.status === "success" || j.status === "error"
-    const phase = j.status === "success" ? "Complete" : j.status === "error" ? "Failed" : j.phase
-    const detail = j.status === "success"
-      ? `Backup left at ${j.backupPath || ""} — delete it after verifying to reclaim space.`
-      : j.status === "error"
-        ? (j.error || "")
-        : `${j.copiedFiles} files · ${fmtBytes(j.bytesCopied)} / ${fmtBytes(j.totalBytes)}`
+    const phases = { preparing: "Preparing destination", copying: "Copying files", linking: "Creating Pinokio link" }
+    const phase = j.status === "success" ? "Complete" : j.status === "error" ? "Failed" : phases[j.phase]
+    let detail = ""
+    if (j.status === "success") {
+      detail = `Backup left at ${j.backupPath} — delete it after verifying to reclaim space.`
+    } else if (j.status === "error") {
+      detail = j.error
+    } else if (j.phase === "copying" && j.totalBytes != null) {
+      detail = `About ${fmtBytes(j.totalBytes)} to copy`
+    }
     return `
       <div class="job">
         <div class="job-head">
           <span class="job-title">${escapeHtml(j.app)} → ${escapeHtml(j.drive)}</span>
-          <span class="job-phase">${done ? "" : '<span class="spinner"></span> '}${escapeHtml(phase)}${done ? "" : " · " + pct + "%"}</span>
+          <span class="job-phase">${done ? "" : '<span class="spinner"></span> '}${escapeHtml(phase)}</span>
         </div>
-        ${done ? "" : `<div class="bar"><div class="bar-fill ok" style="width:${pct}%"></div></div>`}
-        <div class="${j.status === "error" ? "job-error" : "job-detail"}">${escapeHtml(detail)}</div>
+        ${detail ? `<div class="${j.status === "error" ? "job-error" : "job-detail"}">${escapeHtml(detail)}</div>` : ""}
       </div>`
   }).join("")
 }
