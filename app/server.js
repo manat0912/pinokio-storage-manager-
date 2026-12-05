@@ -17,6 +17,7 @@ const API_DIR = path.join(HOME, "api")
 const PUBLIC_DIR = path.join(__dirname, "public")
 const SELF_NAME = path.basename(APP_DIR)
 const WORKER = path.join(__dirname, "scan-worker.js")
+const FIREWALL_PS = path.join(__dirname, "firewall.ps1")
 const execFile = promisify(child_process.execFile)
 
 function parseArgs() {
@@ -337,6 +338,47 @@ function createAppLink(target, source) {
   return fsp.symlink(target, source, WINDOWS ? "junction" : "dir")
 }
 
+// Windows Firewall keys inbound allow rules by the executable's real path.
+// After an app is relocated, its python.exe / node.exe live at a new path, so
+// Windows treats them as brand-new programs and can silently block them (or
+// prompt), which makes the app's web URL appear broken in Pinokio. Pre-adding
+// allow rules for the relocated interpreters avoids the prompt entirely.
+// This is best-effort: adding rules requires elevation, so failures are logged
+// and never fail the migration. The junction keeps the app's Pinokio path
+// (C:\pinokio\api\<app>) unchanged, so the captured web URL is not altered.
+async function allowAppFirewall(appPath, appName) {
+  const result = { added: 0, existing: 0, errors: [] }
+  if (!WINDOWS) return result
+  try {
+    const { stdout } = await execFile("powershell.exe", [
+      "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+      "-File", FIREWALL_PS, "-AppName", appName, "-AppRoot", appPath,
+    ], { windowsHide: true, timeout: 180000 })
+    let rows = []
+    try { rows = JSON.parse((stdout || "").trim() || "[]") } catch {}
+    if (!Array.isArray(rows)) rows = []
+    for (const row of rows) {
+      if (row.action === "added") result.added++
+      else if (row.action === "exists") result.existing++
+      else if (row.action === "error") result.errors.push(row.error || "firewall error")
+    }
+  } catch (error) {
+    result.errors.push(error.message || String(error))
+  }
+  return result
+}
+
+function logFirewall(log, firewall, appName) {
+  if (!WINDOWS) return
+  if (firewall.errors.length) {
+    log.push("Firewall: " + firewall.added + " rule(s) added, " + firewall.existing + " already allowed, " +
+      firewall.errors.length + " failed (" + firewall.errors[0] + "). If " + appName +
+      " cannot be reached, allow it in Windows Firewall or run Storage Manager as administrator.")
+  } else {
+    log.push("Firewall: " + firewall.added + " rule(s) added, " + firewall.existing + " already allowed for " + appName + ".")
+  }
+}
+
 async function entryExists(file) {
   try {
     await fsp.lstat(file)
@@ -403,6 +445,14 @@ async function finishMigration(job, transfer, retry = false) {
   }
   pendingBackupCleanup.delete(job)
   job.backupPath = ""
+  if (WINDOWS) {
+    job.phase = "firewall"
+    job.updatedAt = Date.now()
+    const appName = path.basename(src)
+    const firewall = await allowAppFirewall(dest, appName)
+    logFirewall(job.log, firewall, appName)
+    job.log.push("Pinokio link verified: the app keeps its original launch path, so its web URL is unchanged.")
+  }
   job.phase = "done"
   job.progress = 100
   job.status = "success"
@@ -620,8 +670,9 @@ async function linkExisting(name, target) {
   }
   await createAppLink(target, linkPath)
   await checkAppLink(linkPath, target)
+  const firewall = await allowAppFirewall(target, name)
   refreshApps()
-  return linkPath
+  return { linkPath, firewall }
 }
 
 function isInsideApiDir(p, apiRoot) {
@@ -788,8 +839,17 @@ const server = http.createServer(async (req, res) => {
         const apiRoot = await fsp.realpath(API_DIR).catch(() => API_DIR)
         if (isInsideApiDir(resolved, apiRoot)) return json(res, 400, { error: "Target is already inside the Pinokio api folder" })
         try {
-          const linkPath = await linkExisting(name, resolved)
-          return json(res, 200, { ok: true, path: linkPath, target: resolved })
+          const result = await linkExisting(name, resolved)
+          let firewallMessage = null
+          if (result.firewall) {
+            const fw = result.firewall
+            const parts = []
+            if (fw.added) parts.push(fw.added + " firewall rule(s) added")
+            if (fw.existing) parts.push(fw.existing + " already allowed")
+            if (fw.errors.length) parts.push(fw.errors.length + " failed (run as administrator to allow)")
+            firewallMessage = parts.join(", ") || null
+          }
+          return json(res, 200, { ok: true, path: result.linkPath, target: resolved, firewall: firewallMessage })
         } catch (e) {
           return json(res, 400, { error: String(e && e.message ? e.message : e) })
         }

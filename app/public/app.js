@@ -146,7 +146,7 @@ function renderJobs(jobs) {
     const phases = {
       preparing: "Preparing destination", measuring: "Checking drive speeds", sizing: "Measuring app size",
       copying: "Copying files", verifying: "Verifying copy", linking: "Creating Pinokio link",
-      cleanup: "Removing original backup",
+      cleanup: "Removing original backup", firewall: "Allowing Windows Firewall",
     }
     const phase = j.status === "success" ? "Complete" : j.status === "error" ? "Failed" : phases[j.phase]
     let detail = ""
@@ -278,12 +278,12 @@ async function doLink() {
   btn.disabled = true
   btn.textContent = "Linking…"
   try {
-    await api("/api/link", {
+    const result = await api("/api/link", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name, target }),
     })
-    toast("Link created: " + name, "success")
+    toast("Link created: " + name + (result.firewall ? " · " + result.firewall : ""), "success")
     $("linkTarget").value = ""
     $("linkName").value = ""
     loadState()
