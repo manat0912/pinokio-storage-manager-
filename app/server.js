@@ -43,6 +43,7 @@ const jobs = new Map()
 const pendingBackupCleanup = new WeakMap()
 let jobCounter = 0
 let scanProcess = null
+let firewallBusy = false
 let drivesCache = { data: [], at: 0 }
 let driveDiscovery = null
 let driveScanActive = false
@@ -348,7 +349,7 @@ function createAppLink(target, source) {
 // the migration. The junction keeps the app's Pinokio path (C:\pinokio\api\<app>)
 // unchanged, so the captured web URL is not altered.
 async function allowAppFirewall(appPath, appName, linkPath) {
-  const result = { added: 0, existing: 0, errors: [] }
+  const result = { added: 0, existing: 0, excluded: 0, excludedExisting: 0, errors: [] }
   if (!WINDOWS) return result
   const args = [
     "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
@@ -365,6 +366,13 @@ async function allowAppFirewall(appPath, appName, linkPath) {
       rows = Array.isArray(payload) ? payload : Array.isArray(payload.rules) ? payload.rules : []
     } catch {}
     for (const row of rows) {
+      if (row.kind === "defender") {
+        if (row.action === "added") result.excluded++
+        else if (row.action === "exists") result.excludedExisting++
+        else if (row.action === "error") result.errors.push("Defender: " + (row.error || "exclusion failed"))
+        else if (row.action === "skipped") result.defenderNote = row.error || "Windows Defender settings are unavailable."
+        continue
+      }
       if (row.action === "added") result.added++
       else if (row.action === "exists") result.existing++
       else if (row.action === "error") result.errors.push(row.error || "firewall error")
@@ -377,13 +385,27 @@ async function allowAppFirewall(appPath, appName, linkPath) {
 
 function logFirewall(log, firewall, appName) {
   if (!WINDOWS) return
+  const firewallPart = "Firewall: " + firewall.added + " rule(s) added, " + firewall.existing + " already allowed"
+  const defenderPart = "Windows Defender: " + firewall.excluded + " exclusion(s) added, " +
+    firewall.excludedExisting + " already excluded" + (firewall.defenderNote ? " (" + firewall.defenderNote + ")" : "")
   if (firewall.errors.length) {
-    log.push("Firewall: " + firewall.added + " rule(s) added, " + firewall.existing + " already allowed, " +
-      firewall.errors.length + " failed (" + firewall.errors[0] + "). If " + appName +
-      " cannot be reached, allow it in Windows Firewall.")
+    log.push(firewallPart + ". " + defenderPart + ". " + firewall.errors.length + " failed (" +
+      firewall.errors[0] + "). If " + appName + " cannot be reached, allow it in Windows Firewall.")
   } else {
-    log.push("Firewall: " + firewall.added + " rule(s) added, " + firewall.existing + " already allowed for " + appName + ".")
+    log.push(firewallPart + " for " + appName + ".")
+    log.push(defenderPart + ".")
   }
+}
+
+function firewallSummary(firewall) {
+  const parts = []
+  if (firewall.added) parts.push(firewall.added + " firewall rule(s) added")
+  if (firewall.existing) parts.push(firewall.existing + " firewall rule(s) already allowed")
+  if (firewall.excluded) parts.push(firewall.excluded + " scan exclusion(s) added")
+  if (firewall.excludedExisting) parts.push(firewall.excludedExisting + " scan exclusion(s) already present")
+  if (firewall.defenderNote) parts.push("Windows Defender settings unavailable")
+  if (firewall.errors.length) parts.push(firewall.errors.length + " failed (" + firewall.errors[0] + ")")
+  return parts.join(", ") || "Nothing to change."
 }
 
 // A live app holds file locks and its Pinokio shell still points at the old
@@ -898,6 +920,35 @@ const server = http.createServer(async (req, res) => {
           return json(res, 200, { ok: true, path: result.linkPath, target: resolved, firewall: firewallMessage })
         } catch (e) {
           return json(res, 400, { error: String(e && e.message ? e.message : e) })
+        }
+      })
+      return
+    }
+    // Repairs a relocated app that still lacks firewall rules or scan
+    // exclusions, for example when the administrator prompt was dismissed
+    // during the move. Only missing settings are changed, so calling it again
+    // asks for nothing when everything is already in place.
+    if (pathname === "/api/firewall" && req.method === "POST") {
+      let body = ""
+      req.on("data", (d) => (body += d))
+      req.on("end", async () => {
+        let payload
+        try { payload = JSON.parse(body || "{}") } catch (e) { return json(res, 400, { error: "Invalid JSON" }) }
+        const name = payload?.app
+        if (!validAppName(name)) return json(res, 400, { error: "Invalid app name" })
+        const app = listApps().find((a) => a.name === name)
+        if (!app || !app.relocated) return json(res, 400, { error: "Only a relocated app needs this." })
+        if (!app.target || !path.isAbsolute(app.target)) {
+          return json(res, 400, { error: "The link target for " + name + " is unavailable." })
+        }
+        if (!app.targetExists) return json(res, 400, { error: "Connect the drive that holds " + name + " first." })
+        if (firewallBusy) return json(res, 409, { error: "A firewall update is already running." })
+        firewallBusy = true
+        try {
+          const result = await allowAppFirewall(path.resolve(app.target), name, app.path)
+          return json(res, 200, { ...result, message: firewallSummary(result) })
+        } finally {
+          firewallBusy = false
         }
       })
       return

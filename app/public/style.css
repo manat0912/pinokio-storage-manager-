@@ -208,3 +208,17 @@ body {
   .migrate { grid-template-columns: 1fr; }
   .link-fields { grid-template-columns: 1fr; }
 }
+
+.app-fw {
+  flex: none;
+  margin-left: 8px;
+  padding: 4px 8px;
+  font-size: 11px;
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid #3a3e46;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.app-fw:hover { color: var(--accent); border-color: var(--accent); }
+.app-fw:disabled { opacity: .6; cursor: default; }

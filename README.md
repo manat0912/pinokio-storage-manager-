@@ -30,7 +30,7 @@ On macOS and Linux the destination must be mounted and writable by the account r
 - **Automatic backup cleanup.** The original is temporarily renamed inside `PINOKIO_HOME/api`. Once the link resolves to the verified copy, Storage Manager removes the backup created by that move and frees the space.
 - **Retry transfer and Retry cleanup.** A failed copy or verification leaves the original available. After fixing the reported issue, use **Retry transfer** to start the move again. If the app moved and backup removal failed, **Retry cleanup** checks the remaining backup against the destination and continues cleanup. Retry buttons are available for jobs in the current Storage Manager session.
 - **Link a manually moved app.** Enter the absolute path of an existing app folder and its Pinokio app name. Storage Manager creates a launch link without moving files. Relocated apps are marked as linked, and a missing target is shown as disconnected.
-- **Automatic firewall acceptance (Windows).** After a move or manual link, Storage Manager scans the relocated app for its interpreters (`python.exe`, `pythonw.exe`, `node.exe`) and reads each virtual environment's `pyvenv.cfg` to find the base interpreter it launches, such as Pinokio's bundled Python or a uv-managed CPython. Windows keys firewall rules by executable path, so a relocated interpreter would otherwise be treated as a brand-new program and silently blocked or prompted, which makes the app's web URL appear broken in Pinokio. Because the app is launched through its original Pinokio path, rules are added for both the new physical path and that linked path, so a rule matches whichever path Windows reports. Adding rules needs administrator rights, so Storage Manager asks for approval once per app and adds every rule in that single elevated step. If you dismiss the prompt, it reports the rules it could not add and the transfer still succeeds.
+- **Automatic firewall acceptance (Windows).** After a move or manual link, Storage Manager scans the relocated app for its interpreters (`python.exe`, `pythonw.exe`, `node.exe`) and reads each virtual environment's `pyvenv.cfg` to find the base interpreter it launches, such as Pinokio's bundled Python or a uv-managed CPython. Windows keys firewall rules by executable path, so a relocated interpreter would otherwise be treated as a brand-new program and silently blocked or prompted, which makes the app's web URL appear broken in Pinokio. Because the app is launched through its original Pinokio path, rules are added for both the new physical path and that linked path, so a rule matches whichever path Windows reports. Real-time protection would also walk the whole virtual environment the first time it is read from the new drive, which makes that first launch slow, so the app folder and its interpreters are excluded from Windows Defender scanning in the same step. Everything needs administrator rights, so Storage Manager asks for approval once per app and applies every rule and exclusion in that single elevated step; if you dismiss the prompt, it reports what was skipped and the transfer still succeeds. These settings persist, so later launches need no prompt. For an app moved earlier, or one whose prompt was dismissed, use **Allow firewall** on its row under **Installed applications**: it changes only what is missing and asks for nothing when everything is already allowed.
 - **Running apps are protected.** Before copying, Storage Manager checks for processes running from the app folder or naming a file inside it. If it finds any, the move stops with the process names instead of copying a live install, which would leave locked files and a Pinokio shell pointed at the old folder. Close the app and its terminal, then start the move again.
 - **Web URL is not altered.** Because the app keeps its original Pinokio path through the directory link (`PINOKIO_HOME/api/<name>`), the app launches from the same path as before and Pinokio captures the same web URL. No app files, ports, or URLs are rewritten during a move.
 
@@ -82,6 +82,14 @@ Creates `PINOKIO_HOME/api/<name>` as a link to an existing folder. Use an absolu
 curl -X POST http://127.0.0.1:<port>/api/link \
   -H "Content-Type: application/json" \
   -d '{"name":"ComfyUI","target":"E:\\PinokioApps\\ComfyUI"}'
+```
+
+### Allow a relocated app's new paths (Windows)
+Adds only the firewall rules and Microsoft Defender scan exclusions that are missing. When something is missing it asks for administrator approval once; when everything is already in place it changes nothing and asks for nothing.
+```bash
+curl -X POST http://127.0.0.1:<port>/api/firewall \
+  -H "Content-Type: application/json" \
+  -d '{"app":"ComfyUI"}'
 ```
 
 ### JavaScript example

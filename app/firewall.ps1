@@ -2,7 +2,8 @@ param(
   [string]$AppName,
   [string]$AppRoot,
   [string]$LinkRoot,
-  [string]$Manifest
+  [string]$Manifest,
+  [switch]$NoElevate
 )
 
 $ErrorActionPreference = 'Stop'
@@ -26,7 +27,15 @@ function New-FirewallRule($rule, [string]$app) {
     -Description ("Allowed by Storage Manager for " + $app) -ErrorAction Stop | Out-Null
 }
 
-# Elevated worker: apply a prepared rule list and report the outcome.
+function Add-DefenderExclusion($item) {
+  if ($item.kind -eq 'path') {
+    Add-MpPreference -ExclusionPath $item.value -ErrorAction Stop
+  } else {
+    Add-MpPreference -ExclusionProcess $item.value -ErrorAction Stop
+  }
+}
+
+# Elevated worker: apply a prepared list and report the outcome.
 if ($Manifest) {
   $job = Get-Content -LiteralPath $Manifest -Raw | ConvertFrom-Json
   $applied = New-Object System.Collections.Generic.List[object]
@@ -37,9 +46,18 @@ if ($Manifest) {
         throw 'The executable no longer exists.'
       }
       New-FirewallRule $rule $job.app
-      $applied.Add(@{ program = $rule.path; action = 'added'; display = $rule.display; error = $null })
+      $applied.Add(@{ kind = 'firewall'; target = $rule.path; action = 'added'; error = $null })
     } catch {
-      $applied.Add(@{ program = $rule.path; action = 'error'; display = $rule.display; error = $_.Exception.Message })
+      $applied.Add(@{ kind = 'firewall'; target = $rule.path; action = 'error'; error = $_.Exception.Message })
+    }
+  }
+  foreach ($item in @($job.exclusions)) {
+    if (-not $item) { continue }
+    try {
+      Add-DefenderExclusion $item
+      $applied.Add(@{ kind = 'defender'; target = $item.value; action = 'added'; error = $null })
+    } catch {
+      $applied.Add(@{ kind = 'defender'; target = $item.value; action = 'error'; error = $_.Exception.Message })
     }
   }
   @{ rules = $applied.ToArray() } | ConvertTo-Json -Depth 4 -Compress |
@@ -155,51 +173,113 @@ foreach ($candidate in $candidates) {
   }
   if ($existing.Contains($key) -or $filter) {
     if (-not $existing.Contains($key)) { [void]$existing.Add($key) }
-    $rows.Add(@{ program = $candidate.path; action = 'exists'; display = $candidate.display })
+    $rows.Add(@{ kind = 'firewall'; target = $candidate.path; action = 'exists'; error = $null })
     continue
   }
   $pending.Add($candidate)
 }
 
-if ($pending.Count -gt 0) {
-  $isAdmin = Test-IsAdmin
-  if ($isAdmin) {
+# Real-time protection walks the whole virtual environment on the first read
+# from a new drive, which is what makes the first launch after a move slow.
+# Excluding the app folder and its interpreters keeps later launches normal.
+$defenderPaths = New-Object System.Collections.Generic.List[string]
+$defenderProcesses = New-Object System.Collections.Generic.List[string]
+foreach ($path in @($root, $link)) {
+  if ($path -and (Test-Path -LiteralPath $path -PathType Container) -and ($defenderPaths -notcontains $path)) {
+    $defenderPaths.Add($path)
+  }
+}
+foreach ($candidate in $candidates) {
+  $key = $candidate.path.ToLowerInvariant()
+  foreach ($prefix in @($root, $link)) {
+    if (-not $prefix) { continue }
+    $trimmed = $prefix.ToLowerInvariant().TrimEnd('\')
+    if ($key.StartsWith($trimmed + '\') -and ($defenderProcesses -notcontains $candidate.path)) {
+      $defenderProcesses.Add($candidate.path)
+    }
+  }
+}
+
+$pendingExclusions = New-Object System.Collections.Generic.List[object]
+$defender = $null
+try { $defender = Get-MpPreference -ErrorAction Stop } catch {
+  $rows.Add(@{ kind = 'defender'; target = 'Windows Defender'; action = 'skipped'; error = $_.Exception.Message })
+}
+if ($defender) {
+  $knownPaths = @($defender.ExclusionPath | Where-Object { $_ })
+  $knownProcesses = @($defender.ExclusionProcess | Where-Object { $_ })
+  foreach ($path in $defenderPaths) {
+    if ($knownPaths -contains $path) {
+      $rows.Add(@{ kind = 'defender'; target = $path; action = 'exists'; error = $null })
+    } else {
+      $pendingExclusions.Add(@{ kind = 'path'; value = $path })
+    }
+  }
+  foreach ($process in $defenderProcesses) {
+    if ($knownProcesses -contains $process) {
+      $rows.Add(@{ kind = 'defender'; target = $process; action = 'exists'; error = $null })
+    } else {
+      $pendingExclusions.Add(@{ kind = 'process'; value = $process })
+    }
+  }
+}
+
+if (($pending.Count + $pendingExclusions.Count) -gt 0) {
+  if ((Test-IsAdmin) -or $NoElevate) {
     foreach ($candidate in $pending) {
       try {
         New-FirewallRule $candidate $AppName
-        $rows.Add(@{ program = $candidate.path; action = 'added'; display = $candidate.display })
+        $rows.Add(@{ kind = 'firewall'; target = $candidate.path; action = 'added'; error = $null })
       } catch {
-        $rows.Add(@{ program = $candidate.path; action = 'error'; display = $candidate.display; error = $_.Exception.Message })
+        $rows.Add(@{ kind = 'firewall'; target = $candidate.path; action = 'error'; error = $_.Exception.Message })
+      }
+    }
+    foreach ($item in $pendingExclusions) {
+      try {
+        Add-DefenderExclusion $item
+        $rows.Add(@{ kind = 'defender'; target = $item.value; action = 'added'; error = $null })
+      } catch {
+        $rows.Add(@{ kind = 'defender'; target = $item.value; action = 'error'; error = $_.Exception.Message })
       }
     }
   } else {
-    # One approval prompt for every path, instead of one per rule.
+    # One approval prompt for every rule and exclusion, instead of one each.
     $manifestPath = Join-Path ([System.IO.Path]::GetTempPath()) ('pinokio-firewall-' + [guid]::NewGuid().ToString('N') + '.json')
     $resultPath = $manifestPath + '.out.json'
     try {
-      @{ app = $AppName; rules = @($pending | ForEach-Object { @{ display = $_.display; path = $_.path } }) } |
-        ConvertTo-Json -Depth 5 -Compress | Set-Content -LiteralPath $manifestPath -Encoding UTF8
+      @{
+        app = $AppName
+        rules = @($pending | ForEach-Object { @{ display = $_.display; path = $_.path } })
+        exclusions = $pendingExclusions.ToArray()
+      } | ConvertTo-Json -Depth 5 -Compress | Set-Content -LiteralPath $manifestPath -Encoding UTF8
       $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Manifest "{1}"' -f $PSCommandPath, $manifestPath
       Start-Process -FilePath 'powershell.exe' -ArgumentList $arguments -Verb RunAs -Wait -WindowStyle Hidden -ErrorAction Stop
       if (Test-Path -LiteralPath $resultPath -PathType Leaf) {
         $applied = @((Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json).rules)
         foreach ($row in $applied) {
           if (-not $row) { continue }
-          $rows.Add(@{ program = $row.program; action = $row.action; display = $row.display; error = $row.error })
+          $rows.Add(@{ kind = $row.kind; target = $row.target; action = $row.action; error = $row.error })
         }
       } else {
         foreach ($candidate in $pending) {
-          $rows.Add(@{ program = $candidate.path; action = 'error'; display = $candidate.display
+          $rows.Add(@{ kind = 'firewall'; target = $candidate.path; action = 'error'
             error = 'The administrator step did not report a result. Check Windows Firewall.' })
+        }
+        foreach ($item in $pendingExclusions) {
+          $rows.Add(@{ kind = 'defender'; target = $item.value; action = 'error'
+            error = 'The administrator step did not report a result. Check Windows Defender settings.' })
         }
       }
     } catch {
       $message = $_.Exception.Message
       if ($message -match 'canceled by the user|operation was canceled') {
-        $message = 'The Windows administrator prompt was dismissed, so the firewall rules were not added.'
+        $message = 'The Windows administrator prompt was dismissed, so nothing was changed.'
       }
       foreach ($candidate in $pending) {
-        $rows.Add(@{ program = $candidate.path; action = 'error'; display = $candidate.display; error = $message })
+        $rows.Add(@{ kind = 'firewall'; target = $candidate.path; action = 'error'; error = $message })
+      }
+      foreach ($item in $pendingExclusions) {
+        $rows.Add(@{ kind = 'defender'; target = $item.value; action = 'error'; error = $message })
       }
     } finally {
       Remove-Item -LiteralPath $manifestPath, $resultPath -Force -ErrorAction SilentlyContinue

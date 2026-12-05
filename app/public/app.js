@@ -124,6 +124,7 @@ function renderApps(apps) {
           <span class="app-loc">${escapeHtml(loc)}</span>
         </span>
         <span class="app-size">${sizeHtml}</span>
+        ${a.relocated && a.targetExists ? `<button class="app-fw" data-firewall="${escapeHtml(a.name)}" title="Add firewall rules and scan exclusions only where they are missing">Allow firewall</button>` : ""}
       </label>`
   }).join("")
   el.querySelectorAll("input[name=app]").forEach((r) => {
@@ -147,7 +148,7 @@ function renderJobs(jobs) {
       preparing: "Preparing destination", checking: "Checking for running apps", measuring: "Checking drive speeds",
       sizing: "Measuring app size",
       copying: "Copying files", verifying: "Verifying copy", linking: "Creating Pinokio link",
-      cleanup: "Removing original backup", firewall: "Allowing Windows Firewall",
+      cleanup: "Removing original backup", firewall: "Allowing firewall and scan exclusions",
     }
     const phase = j.status === "success" ? "Complete" : j.status === "error" ? "Failed" : phases[j.phase]
     let detail = ""
@@ -317,6 +318,30 @@ $("moveBtn").addEventListener("click", doMigrate)
 $("jobs").addEventListener("click", event => {
   const button = event.target.closest("button[data-retry]")
   if (button) retryJob(button)
+})
+
+// A relocated app keeps working once its new paths are allowed, so this is the
+// manual way in when the administrator prompt was skipped during the move.
+$("apps").addEventListener("click", async (event) => {
+  const button = event.target.closest("button[data-firewall]")
+  if (!button) return
+  event.preventDefault()
+  const name = button.dataset.firewall
+  button.disabled = true
+  button.textContent = "Waiting…"
+  try {
+    const result = await api("/api/firewall", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ app: name }),
+    })
+    toast(name + " · " + result.message, "success")
+  } catch (error) {
+    toast("Firewall update failed: " + error.message, "error")
+  } finally {
+    button.disabled = false
+    button.textContent = "Allow firewall"
+  }
 })
 
 loadState()
