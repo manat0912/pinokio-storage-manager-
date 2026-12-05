@@ -144,7 +144,8 @@ function renderJobs(jobs) {
     const done = j.status === "success" || j.status === "error"
     const percent = Math.max(0, Math.min(100, j.progress || 0))
     const phases = {
-      preparing: "Preparing destination", measuring: "Checking drive speeds", sizing: "Measuring app size",
+      preparing: "Preparing destination", checking: "Checking for running apps", measuring: "Checking drive speeds",
+      sizing: "Measuring app size",
       copying: "Copying files", verifying: "Verifying copy", linking: "Creating Pinokio link",
       cleanup: "Removing original backup", firewall: "Allowing Windows Firewall",
     }

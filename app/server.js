@@ -343,20 +343,27 @@ function createAppLink(target, source) {
 // Windows treats them as brand-new programs and can silently block them (or
 // prompt), which makes the app's web URL appear broken in Pinokio. Pre-adding
 // allow rules for the relocated interpreters avoids the prompt entirely.
-// This is best-effort: adding rules requires elevation, so failures are logged
-// and never fail the migration. The junction keeps the app's Pinokio path
-// (C:\pinokio\api\<app>) unchanged, so the captured web URL is not altered.
-async function allowAppFirewall(appPath, appName) {
+// This is best-effort: adding rules requires elevation, so the first run asks
+// for administrator approval once and failures are only logged, never failing
+// the migration. The junction keeps the app's Pinokio path (C:\pinokio\api\<app>)
+// unchanged, so the captured web URL is not altered.
+async function allowAppFirewall(appPath, appName, linkPath) {
   const result = { added: 0, existing: 0, errors: [] }
   if (!WINDOWS) return result
+  const args = [
+    "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+    "-File", FIREWALL_PS, "-AppName", appName, "-AppRoot", appPath,
+  ]
+  // The app is launched through its original Pinokio path, which is the link.
+  if (linkPath) args.push("-LinkRoot", linkPath)
   try {
-    const { stdout } = await execFile("powershell.exe", [
-      "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-      "-File", FIREWALL_PS, "-AppName", appName, "-AppRoot", appPath,
-    ], { windowsHide: true, timeout: 180000 })
+    // The first run asks for administrator approval once, for every rule.
+    const { stdout } = await execFile("powershell.exe", args, { windowsHide: true, timeout: 300000 })
     let rows = []
-    try { rows = JSON.parse((stdout || "").trim() || "[]") } catch {}
-    if (!Array.isArray(rows)) rows = []
+    try {
+      const payload = JSON.parse((stdout || "").trim() || "{}")
+      rows = Array.isArray(payload) ? payload : Array.isArray(payload.rules) ? payload.rules : []
+    } catch {}
     for (const row of rows) {
       if (row.action === "added") result.added++
       else if (row.action === "exists") result.existing++
@@ -373,9 +380,39 @@ function logFirewall(log, firewall, appName) {
   if (firewall.errors.length) {
     log.push("Firewall: " + firewall.added + " rule(s) added, " + firewall.existing + " already allowed, " +
       firewall.errors.length + " failed (" + firewall.errors[0] + "). If " + appName +
-      " cannot be reached, allow it in Windows Firewall or run Storage Manager as administrator.")
+      " cannot be reached, allow it in Windows Firewall.")
   } else {
     log.push("Firewall: " + firewall.added + " rule(s) added, " + firewall.existing + " already allowed for " + appName + ".")
+  }
+}
+
+// A live app holds file locks and its Pinokio shell still points at the old
+// folder, so copying it would produce a broken install. Detect processes that
+// run from the app folder or name a file inside it before the copy starts.
+async function runningAppProcesses(appPath) {
+  if (!WINDOWS) return []
+  const root = path.resolve(appPath)
+  const quoted = (root.endsWith(path.sep) ? root : root + path.sep).toLowerCase().replace(/'/g, "''")
+  const script = [
+    "$root = '" + quoted + "'",
+    "$names = @('python.exe', 'pythonw.exe', 'python3.exe', 'node.exe')",
+    "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {",
+    "  if ($_.ProcessId -eq $PID) { return $false }",
+    "  $exe = $_.ExecutablePath; $cmd = $_.CommandLine",
+    "  if (-not $exe) { return $false }",
+    "  if ($exe.ToLowerInvariant().StartsWith($root, [StringComparison]::Ordinal)) { return $true }",
+    "  ($names -contains [IO.Path]::GetFileName($exe)) -and $cmd -and $cmd.ToLowerInvariant().Contains($root)",
+    "} | Select-Object -First 5 -Property ProcessId, Name | ConvertTo-Json -Compress",
+  ].join("\n")
+  try {
+    const { stdout } = await execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script],
+      { windowsHide: true, timeout: 20000 })
+    const parsed = JSON.parse((stdout || "").trim() || "[]")
+    return (Array.isArray(parsed) ? parsed : [parsed])
+      .filter(Boolean)
+      .map(row => (row.Name || "process") + " (" + row.ProcessId + ")")
+  } catch {
+    return []
   }
 }
 
@@ -449,7 +486,7 @@ async function finishMigration(job, transfer, retry = false) {
     job.phase = "firewall"
     job.updatedAt = Date.now()
     const appName = path.basename(src)
-    const firewall = await allowAppFirewall(dest, appName)
+    const firewall = await allowAppFirewall(dest, appName, src)
     logFirewall(job.log, firewall, appName)
     job.log.push("Pinokio link verified: the app keeps its original launch path, so its web URL is unchanged.")
   }
@@ -511,6 +548,15 @@ async function runMigration(job) {
   const log = job.log
   const src = path.join(API_DIR, appName)
   const original = await checkDirectory(src)
+  job.phase = "checking"
+  job.updatedAt = Date.now()
+  const running = await runningAppProcesses(src)
+  if (running.length) {
+    throw new Error("Stop " + appName + " before moving it. Still running: " + running.join(", ") +
+      ". Close the app and its terminal, then start the move again.")
+  }
+  job.phase = "preparing"
+  job.updatedAt = Date.now()
   const app = state.apps.find(a => WINDOWS ? a.name.toLowerCase() === appName.toLowerCase() : a.name === appName)
   const destRoot = path.join(WINDOWS ? drive + path.sep : drive, "PinokioApps")
   const dest = path.join(destRoot, appName)
@@ -670,7 +716,7 @@ async function linkExisting(name, target) {
   }
   await createAppLink(target, linkPath)
   await checkAppLink(linkPath, target)
-  const firewall = await allowAppFirewall(target, name)
+  const firewall = await allowAppFirewall(target, name, linkPath)
   refreshApps()
   return { linkPath, firewall }
 }
