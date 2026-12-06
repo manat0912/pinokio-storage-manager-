@@ -5,7 +5,7 @@ const child_process = require("child_process")
 const { promisify } = require("util")
 
 const { findPinokio, memoryUrl, readMenu, openNative, ping, probeSocket, parseHttpUrl } = require("./pinokio-api")
-const { ensureShim, restoreShim } = require("./launcher")
+const { ensureShim, restoreShim, launcherStatus } = require("./launcher")
 
 const execFile = promisify(child_process.execFile)
 const WINDOWS = process.platform === "win32"
@@ -256,7 +256,8 @@ async function repair(options) {
   let shim = { status: "skipped", detail: "No change needed." }
   if (identityMismatch) {
     if (action === "diagnose") {
-      shim = { status: "needed", detail: "A relocation-safe launcher would make the Web UI entry appear." }
+      // Read the launcher instead of assuming it still needs the adaptation.
+      shim = await launcherStatus(logical)
     } else {
       shim = await ensureShim(logical)
     }
@@ -447,4 +448,4 @@ async function livePorts(ports, exclude) {
   return found
 }
 
-module.exports = { repair, ensureShim, restoreShim }
+module.exports = { repair, ensureShim, restoreShim, launcherStatus }

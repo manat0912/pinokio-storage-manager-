@@ -118,6 +118,25 @@ async function inspectLauncher(file) {
   }
 }
 
+// Read-only: tells the report whether the shim is already installed, without
+// writing anything or loading the launcher.
+async function launcherStatus(appPath) {
+  const launcher = await launcherInfo(appPath)
+  if (!launcher) {
+    return { status: "missing", detail: "No pinokio.js was found in the app folder, so there is nothing to adapt." }
+  }
+  let current = ""
+  try {
+    current = await fsp.readFile(launcher.file, "utf8")
+  } catch (error) {
+    return { status: "missing", detail: "The launcher at " + launcher.file + " could not be read." }
+  }
+  if (current.includes(SHIM_MARK)) {
+    return { status: "present", detail: "A relocation-safe launcher is already installed." }
+  }
+  return { status: "needed", detail: "A relocation-safe launcher would make the Web UI entry appear." }
+}
+
 async function ensureShim(appPath) {
   const launcher = await launcherInfo(appPath)
   if (!launcher) return { status: "skipped", detail: "This app has no Pinokio launcher to adapt." }
@@ -200,4 +219,4 @@ async function restoreShim(appPath) {
   return { status: "restored", detail: "Restored the original launcher." }
 }
 
-module.exports = { ensureShim, restoreShim }
+module.exports = { ensureShim, restoreShim, launcherStatus }
