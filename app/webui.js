@@ -263,7 +263,8 @@ async function repair(options) {
     }
   }
   const shimStatus = shim.status === "installed" ? "fixed" : shim.status === "present" ? "ok" :
-    shim.status === "failed" ? "fail" : shim.status === "needed" ? "warn" : "skip"
+    shim.status === "failed" ? "fail" : shim.status === "needed" ? "warn" :
+    shim.status === "missing" ? "warn" : "skip"
   add("launcher", "Launcher compatibility", shimStatus, shim.detail)
 
   // 4. The URL Pinokio registered for the app, plus what is actually running.
