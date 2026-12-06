@@ -3,3 +3,4 @@ node_modules/
 logs/
 *.pinokio-backup*/
 cache/
+pinokio.relocated-original.js
