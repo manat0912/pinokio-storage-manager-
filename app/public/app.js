@@ -1,6 +1,7 @@
 let state = null
 let selectedApp = null
 let selectedDrive = null
+let webuiApp = null
 const retrying = new Set()
 
 const $ = (sel) => document.querySelector(/^[#.]/.test(sel) ? sel : "#" + sel)
@@ -124,7 +125,10 @@ function renderApps(apps) {
           <span class="app-loc">${escapeHtml(loc)}</span>
         </span>
         <span class="app-size">${sizeHtml}</span>
-        ${a.relocated && a.targetExists ? `<button class="app-fw" data-firewall="${escapeHtml(a.name)}" title="Add firewall rules and scan exclusions only where they are missing">Allow firewall</button>` : ""}
+        ${a.relocated && a.targetExists ? `<span class="app-actions">
+          <button class="app-fw" data-webui="${escapeHtml(a.name)}" title="Restore this moved app's Web UI entry and open it inside Pinokio">Repair Web UI Activation</button>
+          <button class="app-fw" data-firewall="${escapeHtml(a.name)}" title="Add firewall rules and scan exclusions only where they are missing">Allow firewall</button>
+        </span>` : ""}
       </label>`
   }).join("")
   el.querySelectorAll("input[name=app]").forEach((r) => {
@@ -149,6 +153,7 @@ function renderJobs(jobs) {
       sizing: "Measuring app size",
       copying: "Copying files", verifying: "Verifying copy", linking: "Creating Pinokio link",
       cleanup: "Removing original backup", firewall: "Allowing firewall and scan exclusions",
+      webui: "Preparing the Web UI entry",
     }
     const phase = j.status === "success" ? "Complete" : j.status === "error" ? "Failed" : phases[j.phase]
     let detail = ""
@@ -285,7 +290,8 @@ async function doLink() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name, target }),
     })
-    toast("Link created: " + name + (result.firewall ? " · " + result.firewall : ""), "success")
+    toast("Link created: " + name + (result.firewall ? " · " + result.firewall : "") +
+      (result.webui ? " · " + result.webui : ""), "success")
     $("linkTarget").value = ""
     $("linkName").value = ""
     loadState()
@@ -320,8 +326,88 @@ $("jobs").addEventListener("click", event => {
   if (button) retryJob(button)
 })
 
+const WEBUI_ICON = { ok: "✓", fixed: "✓", warn: "!", fail: "✕", skip: "–" }
+
+function renderWebui(result) {
+  const panel = $("webuiPanel")
+  panel.hidden = false
+  $("webuiTitle").textContent = "Repair Web UI activation · " + result.app
+  const message = $("webuiMessage")
+  message.textContent = result.message || ""
+  message.className = "webui-message " + (result.status === "failed" ? "fail" : result.ok ? "ok" : "warn")
+  $("webuiSteps").innerHTML = (result.steps || []).map((step) => `
+    <div class="webui-step ${escapeHtml(step.status)}">
+      <span class="webui-icon">${WEBUI_ICON[step.status] || "•"}</span>
+      <span class="webui-label">${escapeHtml(step.label)}</span>
+      <span class="webui-detail">${escapeHtml(step.detail)}</span>
+    </div>`).join("")
+  const launcher = (result.steps || []).find((step) => step.id === "launcher")
+  $("webuiRestore").hidden = result.action === "restore" ||
+    !(launcher && (launcher.status === "fixed" || launcher.status === "ok"))
+  webuiApp = result.app
+}
+
+async function repairWebui(button) {
+  const name = button.dataset.webui
+  button.disabled = true
+  button.textContent = "Checking…"
+  $("webuiPanel").hidden = false
+  $("webuiTitle").textContent = "Repair Web UI activation · " + name
+  $("webuiMessage").textContent = "Checking the link, the running app and Pinokio's runtime state…"
+  $("webuiMessage").className = "webui-message"
+  $("webuiSteps").innerHTML = ""
+  $("webuiRestore").hidden = true
+  webuiApp = name
+  try {
+    const result = await api("/api/webui", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ app: name, action: "repair" }),
+    })
+    renderWebui(result)
+    toast(name + " · " + result.message, result.ok ? "success" : "error")
+  } catch (error) {
+    $("webuiMessage").textContent = "Repair failed: " + error.message
+    $("webuiMessage").className = "webui-message fail"
+    toast("Web UI repair failed: " + error.message, "error")
+  } finally {
+    button.disabled = false
+    button.textContent = "Repair Web UI Activation"
+  }
+}
+
+async function restoreLauncher() {
+  if (!webuiApp) return
+  const button = $("webuiRestore")
+  button.disabled = true
+  try {
+    const result = await api("/api/webui", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ app: webuiApp, action: "restore" }),
+    })
+    renderWebui(result)
+    toast(webuiApp + " · " + result.message, "success")
+  } catch (error) {
+    toast("Restore failed: " + error.message, "error")
+  } finally {
+    button.disabled = false
+  }
+}
+
+$("webuiClose").addEventListener("click", () => { $("webuiPanel").hidden = true })
+$("webuiRestore").addEventListener("click", restoreLauncher)
+
 // A relocated app keeps working once its new paths are allowed, so this is the
 // manual way in when the administrator prompt was skipped during the move.
+$("apps").addEventListener("click", (event) => {
+  const webuiButton = event.target.closest("button[data-webui]")
+  if (webuiButton) {
+    event.preventDefault()
+    repairWebui(webuiButton)
+  }
+})
+
 $("apps").addEventListener("click", async (event) => {
   const button = event.target.closest("button[data-firewall]")
   if (!button) return

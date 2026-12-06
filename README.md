@@ -20,6 +20,7 @@ On macOS and Linux the destination must be mounted and writable by the account r
 2. Stop the installed app you want to move, then select it in **Installed applications**.
 3. Select a different drive or mounted volume and click **Move selected app**.
 4. Follow the **Move application** progress bar. The app stays accessible from its original Pinokio entry after the move. Keep the destination connected when using the moved app.
+5. If an app was moved before this version, or its **Open Web UI** entry is missing, click **Repair Web UI** on its row.
 
 ## Transfer and recovery features
 
@@ -32,7 +33,9 @@ On macOS and Linux the destination must be mounted and writable by the account r
 - **Link a manually moved app.** Enter the absolute path of an existing app folder and its Pinokio app name. Storage Manager creates a launch link without moving files. Relocated apps are marked as linked, and a missing target is shown as disconnected.
 - **Automatic firewall acceptance (Windows).** After a move or manual link, Storage Manager scans the relocated app for its interpreters (`python.exe`, `pythonw.exe`, `node.exe`) and reads each virtual environment's `pyvenv.cfg` to find the base interpreter it launches, such as Pinokio's bundled Python or a uv-managed CPython. Windows keys firewall rules by executable path, so a relocated interpreter would otherwise be treated as a brand-new program and silently blocked or prompted, which makes the app's web URL appear broken in Pinokio. Because the app is launched through its original Pinokio path, rules are added for both the new physical path and that linked path, so a rule matches whichever path Windows reports. Real-time protection would also walk the whole virtual environment the first time it is read from the new drive, which makes that first launch slow, so the app folder and its interpreters are excluded from Windows Defender scanning in the same step. Everything needs administrator rights, so Storage Manager asks for approval once per app and applies every rule and exclusion in that single elevated step; if you dismiss the prompt, it reports what was skipped and the transfer still succeeds. These settings persist, so later launches need no prompt. For an app moved earlier, or one whose prompt was dismissed, use **Allow firewall** on its row under **Installed applications**: it changes only what is missing and asks for nothing when everything is already allowed.
 - **Running apps are protected.** Before copying, Storage Manager checks for processes running from the app folder or naming a file inside it. If it finds any, the move stops with the process names instead of copying a live install, which would leave locked files and a Pinokio shell pointed at the old folder. Close the app and its terminal, then start the move again.
-- **Web URL is not altered.** Because the app keeps its original Pinokio path through the directory link (`PINOKIO_HOME/api/<name>`), the app launches from the same path as before and Pinokio captures the same web URL. No app files, ports, or URLs are rewritten during a move.
+- **Web URL is preserved.** Because the app keeps its original Pinokio path through the directory link (`PINOKIO_HOME/api/<name>`), the app launches from the same path as before and Pinokio captures the same web URL. No ports or URLs are rewritten during a move.
+- **Web UI activation after a move.** Pinokio records a running script's variables under the app's Pinokio path, such as `PINOKIO_HOME/api/<name>/start.js`. Node resolves the directory link when it loads the launcher, so the launcher's own `info.running()` and `info.local()` look in the app's real folder on the other drive instead. The app keeps running and its URL stays reachable, but Pinokio never shows the **Open Web UI** entry. A move therefore keeps the original launcher as `pinokio.relocated-original.js` and installs a small launcher in its place that resolves the same state through the Pinokio path. Use **Repair Web UI** on an app that was moved before this existed; **Undo launcher change** puts the original file back.
+- **Repair Web UI.** For one relocated app, this checks the link, the registered URL, whether the URL belongs to that app, and the menu Pinokio renders, then adapts the launcher and asks Pinokio to open that URL in its browser surface. It reports every check, never restarts the app, and only changes what is missing. Run it after reconnecting a drive or after a Pinokio update. Launchers that do not use Pinokio's `info.running()` / `info.local()` helpers, such as one that exports a function and resolves paths itself, are left untouched and the report says so. If Pinokio never captured a URL for a running app, the report asks for one restart from Pinokio, because Pinokio only registers that value while a launcher runs.
 
 ## API
 
@@ -92,6 +95,16 @@ curl -X POST http://127.0.0.1:<port>/api/firewall \
   -d '{"app":"ComfyUI"}'
 ```
 
+### Repair an app's Web UI activation
+The repair keeps the app running: it resolves the link, verifies the URL, adapts the launcher so Pinokio can read the app's runtime state, and opens the URL in Pinokio's own browser surface. `action` is `repair`, `diagnose` (change nothing; also the default when `action` is omitted) or `restore` (put the original launcher back). Send `"activate": false` to skip opening the Web UI.
+```bash
+curl -X POST http://127.0.0.1:<port>/api/webui \
+  -H "Content-Type: application/json" \
+  -d '{"app":"ComfyUI","action":"repair"}'
+```
+
+The response contains a `status` (`ready`, `needs-repair`, `needs-start`, `needs-restart` or `failed`), a `message`, the `url` that was verified, an `opened` flag for the open request, and a `steps` array with each check and repair. `needs-start` means the app is not running, `needs-restart` means it is running but Pinokio has no URL for it, so one restart from Pinokio is needed; in both cases the launcher is still adapted for the next start. `needs-repair` means a diagnose found the launcher still unadapted. `ready` means the checks finished; the message says whether Pinokio's menu already lists the URL or a reload is still needed. The open request is best effort, because Pinokio may fall back to the system browser.
+
 ### JavaScript example
 ```js
 const state = await fetch("http://127.0.0.1:<port>/api/state").then(r => r.json())
@@ -112,4 +125,8 @@ print(s["drives"], s["apps"])
 
 requests.post("http://127.0.0.1:<port>/api/migrate",
               json={"app": "ComfyUI", "drive": "E:"})
+
+repair = requests.post("http://127.0.0.1:<port>/api/webui",
+                       json={"app": "ComfyUI", "action": "repair"}).json()
+print(repair["status"], repair["message"])
 ```

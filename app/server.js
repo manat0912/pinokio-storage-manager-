@@ -9,6 +9,7 @@ const { promisify } = require("util")
 const { probeDrive, transferProfile, watchCopy } = require("./drive-speeds")
 const { verifyCopy } = require("./verify-copy")
 const { posixStorage, checkForMounts, copyWithTar } = require("./posix-storage")
+const webui = require("./webui")
 
 const WINDOWS = process.platform === "win32"
 const APP_DIR = path.resolve(__dirname, "..")
@@ -44,6 +45,7 @@ const pendingBackupCleanup = new WeakMap()
 let jobCounter = 0
 let scanProcess = null
 let firewallBusy = false
+const webuiBusy = new Set()
 let drivesCache = { data: [], at: 0 }
 let driveDiscovery = null
 let driveScanActive = false
@@ -512,6 +514,26 @@ async function finishMigration(job, transfer, retry = false) {
     logFirewall(job.log, firewall, appName)
     job.log.push("Pinokio link verified: the app keeps its original launch path, so its web URL is unchanged.")
   }
+  // Node resolves the new directory link when Pinokio loads the app's
+  // launcher, so the launcher reports its physical folder while Pinokio keys
+  // running scripts and local variables by the Pinokio path. Adapting the
+  // launcher here keeps the app's Web UI entry working after the move.
+  job.phase = "webui"
+  job.updatedAt = Date.now()
+  // A finished transfer must not be reported as failed because of this step.
+  let shim = { status: "skipped", detail: "" }
+  try {
+    shim = await webui.ensureShim(src)
+  } catch (error) {
+    shim = { status: "failed", detail: String(error && error.message ? error.message : error) }
+  }
+  if (shim.status === "installed") {
+    job.log.push("Web UI compatibility: installed a relocation-safe launcher, so the app's Web UI entry keeps working.")
+  } else if (shim.status === "present") {
+    job.log.push("Web UI compatibility: the relocation-safe launcher is already installed.")
+  } else if (shim.status === "failed") {
+    job.log.push("Web UI compatibility was not installed (" + shim.detail + "). Use Repair Web UI Activation on the app.")
+  }
   job.phase = "done"
   job.progress = 100
   job.status = "success"
@@ -739,8 +761,14 @@ async function linkExisting(name, target) {
   await createAppLink(target, linkPath)
   await checkAppLink(linkPath, target)
   const firewall = await allowAppFirewall(target, name, linkPath)
+  let shim = { status: "skipped", detail: "" }
+  try {
+    shim = await webui.ensureShim(linkPath)
+  } catch (error) {
+    shim = { status: "failed", detail: String(error && error.message ? error.message : error) }
+  }
   refreshApps()
-  return { linkPath, firewall }
+  return { linkPath, firewall, shim }
 }
 
 function isInsideApiDir(p, apiRoot) {
@@ -908,6 +936,9 @@ const server = http.createServer(async (req, res) => {
         if (isInsideApiDir(resolved, apiRoot)) return json(res, 400, { error: "Target is already inside the Pinokio api folder" })
         try {
           const result = await linkExisting(name, resolved)
+          let webuiMessage = null
+          if (result.shim && result.shim.status === "installed") webuiMessage = "Web UI compatibility installed"
+          else if (result.shim && result.shim.status === "failed") webuiMessage = "Web UI compatibility failed: " + result.shim.detail
           let firewallMessage = null
           if (result.firewall) {
             const fw = result.firewall
@@ -917,7 +948,7 @@ const server = http.createServer(async (req, res) => {
             if (fw.errors.length) parts.push(fw.errors.length + " failed (run as administrator to allow)")
             firewallMessage = parts.join(", ") || null
           }
-          return json(res, 200, { ok: true, path: result.linkPath, target: resolved, firewall: firewallMessage })
+          return json(res, 200, { ok: true, path: result.linkPath, target: resolved, firewall: firewallMessage, webui: webuiMessage })
         } catch (e) {
           return json(res, 400, { error: String(e && e.message ? e.message : e) })
         }
@@ -949,6 +980,48 @@ const server = http.createServer(async (req, res) => {
           return json(res, 200, { ...result, message: firewallSummary(result) })
         } finally {
           firewallBusy = false
+        }
+      })
+      return
+    }
+    // Repairs Pinokio's native Web UI for a relocated app without restarting
+    // it: resolves the link, proves the URL belongs to the app, adapts the
+    // launcher so Pinokio can read its runtime state, and opens the URL in
+    // Pinokio's own browser surface.
+    if (pathname === "/api/webui" && req.method === "POST") {
+      if (!/^application\/json(?:;|$)/i.test(req.headers["content-type"] || "")) {
+        return json(res, 415, { error: "Use application/json to repair the Web UI." })
+      }
+      let body = ""
+      req.on("data", (d) => (body += d))
+      req.on("end", async () => {
+        let payload
+        try { payload = JSON.parse(body || "{}") } catch (e) { return json(res, 400, { error: "Invalid JSON" }) }
+        const name = payload?.app
+        if (!validAppName(name)) return json(res, 400, { error: "Invalid app name" })
+        const app = listApps().find((a) => a.name === name)
+        if (!app) return json(res, 404, { error: "App folder not found: " + name })
+        if (!app.relocated) return json(res, 400, { error: "Only a relocated app needs this." })
+        // Only an explicit request changes anything; a bare payload is read-only.
+        const action = payload?.action === "repair" ? "repair" : payload?.action === "restore" ? "restore" : "diagnose"
+        if (action !== "restore" && !app.targetExists) {
+          return json(res, 400, { error: "Connect the drive that holds " + name + " first." })
+        }
+        if (webuiBusy.has(name)) return json(res, 409, { error: "A Web UI repair is already running for " + name + "." })
+        webuiBusy.add(name)
+        try {
+          const result = await webui.repair({
+            app,
+            apiDir: API_DIR,
+            action,
+            activate: action === "repair" && payload?.activate !== false,
+          })
+          refreshApps()
+          return json(res, 200, result)
+        } catch (e) {
+          return json(res, 500, { error: String(e && e.message ? e.message : e) })
+        } finally {
+          webuiBusy.delete(name)
         }
       })
       return

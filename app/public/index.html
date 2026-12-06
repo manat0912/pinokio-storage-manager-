@@ -44,6 +44,18 @@
       <div id="apps" class="list"></div>
     </section>
 
+    <section id="webuiPanel" class="panel panel-wide" hidden>
+      <div class="panel-head">
+        <h2 id="webuiTitle">Repair Web UI activation</h2>
+        <div class="webui-actions">
+          <button id="webuiRestore" class="btn btn-ghost" hidden>Undo launcher change</button>
+          <button id="webuiClose" class="btn btn-ghost">Close</button>
+        </div>
+      </div>
+      <p id="webuiMessage" class="webui-message" role="status"></p>
+      <div id="webuiSteps" class="webui-steps"></div>
+    </section>
+
     <section class="panel panel-wide">
       <div class="panel-head">
         <h2>Move application</h2>
@@ -57,8 +69,9 @@
           <label class="block-label">Migration</label>
           <div class="hint">
             Stop the selected app before moving it. Storage Manager copies it to the selected
-            drive, verifies the copy, and creates a link at the original Pinokio path.
-            Once the link is verified, Storage Manager removes the temporary backup.
+            drive,             verifies the copy, and creates a link at the original Pinokio path.
+            Once the link is verified, Storage Manager removes the temporary backup and adapts the
+            launcher so the app's Web UI entry keeps working from the new drive.
           </div>
           <button id="moveBtn" class="btn btn-primary" disabled>Move selected app</button>
         </div>
